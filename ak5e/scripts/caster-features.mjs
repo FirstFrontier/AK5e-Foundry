@@ -15,6 +15,7 @@ import { registerChain, chainPools, SPARK_EFFECTS, CHAIN_READINGS } from "./cast
 import { registerMystic, MYSTIC_MANUAL, MYSTIC_COMMANDS, mysticCharge } from "./caster-mystic.mjs";
 export { MYSTIC_MANUAL, mysticCharge };
 import { registerMech, handleDroneRelay, requestCasterDrone, MECH_READINGS } from "./caster-mech.mjs";
+import { registerMechAccord, undoMechAccordUse, mechAccordCommand, MECH_ACCORD_MANUAL } from "./caster-mech-accord.mjs";
 import { primalRest } from "./caster-primal.mjs";
 import { useRabbitFromHat, powerFromWithin, armEmpoweredArts, selectSignatureArt, rerollSignatureDice, undoCoreUse, coreRest, validateCoreContext, CORE_FEATURES } from "./caster-core.mjs";
 export { SPARK_EFFECTS, CHAIN_READINGS, MECH_READINGS, requestCasterDrone };
@@ -30,7 +31,7 @@ export function registerBase({ castArt } = {}) {
   setBaseCastArt(castArt);
   if (baseInstalled) return;
   baseInstalled = true;
-  registerCasterUses({ plans: basePlans, readings: { unendingBasis: BASE_READINGS.unendingBasis, doublecastCost: BASE_READINGS.doublecastCost } });
+  registerCasterUses({ plans: basePlans, readings: { unendingBasis: BASE_READINGS.unendingBasis } });
 }
 /** True when `useId` names a base (non-branch) receipt, so `useRoll`/`undoUse` route to the base layer. */
 function isBaseUse(actor, useId) {
@@ -38,7 +39,7 @@ function isBaseUse(actor, useId) {
   return (casterState(actor).undo ?? []).some(entry => entry.id === useId && entry.base === true);
 }
 // Branch use plans and pools are pure registries (no Foundry side effects), so commands route even before `ready`.
-registerPrimalSplash(); registerChain(); registerMech(); registerMystic();
+registerPrimalSplash(); registerChain(); registerMech(); registerMechAccord(); registerMystic();
 let installed = false;
 const safe = promise => Promise.resolve(promise).catch(error => { console.error("AK5e | Caster", error); ui.notifications.error(error.message); });
 const RULINGS = Object.freeze({
@@ -78,7 +79,7 @@ export function getCasterView(actor) {
       "Talents, Module effects, Operator Skill riders and Arts without reviewed native activities retain their printed manual procedures.",
       "Apply Signature/Potent damage through the reviewed damage helper; ordinary native Apply Damage does not enforce these exceptions.",
       ...(state.residual?.active && state.residual.amounts?.length > 1 && !state.residual.choice ? [`Army of One: several levelled Arts this Turn; the latest Art's AP (${state.residual.amount}) applies until you choose a reading with "Residual Energy: choose a reading".`] : []),
-      ...(casterBranch(actor)==="mech-accord" ? ["Jury Rigging, drone commands, Wolfpack Doctrine and rebuilding follow WORKFLOW.md §3.2: warnings with Use anyway, Roll buttons, and undo from their cards. Drone Actors are created or linked by the GM's client on request."] : []),
+      ...(casterBranch(actor)==="mech-accord" ? MECH_ACCORD_MANUAL : []),
       ...(casterBranch(actor)==="primal" ? ["Residual Suffering and Elemental Burst apply the Condition; any Enduring Affliction effect other than Charmed's Speed 0 is resolved at the table.",
         "Debilitate and Destroy: you confirm the target's negative Status Condition; the GM can correct it."] : []),
       ...(casterBranch(actor)==="splash" ? ["Controlled Detonation adds +2 to the DC on Art chat cards for Sphere, Cone, Cube, Cylinder and Line areas. Safe Zone creatures succeed automatically at the table.",
@@ -133,11 +134,16 @@ export async function casterCommand(actor, command, data = {}, operationId = glo
     if (localOp?.command === "unending" || localUndo?.command === "unending" || localUndo?.command === "baseCast" || (localSpend && !localUndo)) {
       // fall through to local handling below
     } else if (command === "undoUse" && (casterState(actor).undo ?? []).some(entry => entry.id === data.useId && ["rabbit", "powerWithin", "signature", "empower", "signatureDice"].includes(entry.command))) return undoCoreUse(actor, data.useId);
+    else if (command === "undoUse" && localUndo?.command === "residualReading" && localUndo.caster?.residual) return undoMechAccordUse(actor, data.useId);
     else if (isCasterUseCommand(command) || (command === "damage" && casterBranch(actor) === "splash")) return primalSplashCommand(actor, command, data, operationId, serial);
-  } else if (isCasterUseCommand(command) || (command === "damage" && casterBranch(actor) === "splash")) return primalSplashCommand(actor, command, data, operationId, serial);
+  } else if (command === "residualReading") return mechAccordCommand(actor, command, data, operationId);
+  else if (isCasterUseCommand(command) || (command === "damage" && casterBranch(actor) === "splash")) return primalSplashCommand(actor, command, data, operationId, serial);
   // Core branch delegation (C2): the Core module owns its own per-Actor serial, so its commands
   // return here and never enter the outer serial / burst handling below. The recovery gate is
   // preserved: prepared inline work or a failed cast blocks a new Core use until retry or reconcile.
+  // Mech-Accord's branch-local receipts use the same replayable queue as Core. Engine commands
+  // (Jury Rigging, drone movement, Wolfpack and rebuilding) were already handled above.
+  // (residualReading dispatches to the adapter above, before generic engine dispatch.)
   if (["rabbit", "powerWithin", "signature", "empower", "signatureDice"].includes(command)) {
     const ledger = casterState(actor);
     need(!(ledger.operations ?? []).some(o => ["prepared", "applying", "eventFailed"].includes(o.status) && o.id !== operationId) && !(ledger.casts ?? []).some(c => c.status === "failed"),
@@ -385,6 +391,7 @@ export function registerCasterFeatureHooks() {
   registerPrimalSplash();
   registerChain();
   registerMech();
+  registerMechAccord();
   registerMystic();
   registerCasterCastingHooks();
   onAk5eEvent("apSpent",handleCasterEvent);onAk5eEvent("artCast",handleCasterEvent);onAk5eEvent("turnStart",casterTurnEvent);onAk5eEvent("turnEnd",casterTurnEvent);

@@ -37,7 +37,7 @@ export const TRIAGE_FEATURES = Object.freeze([
   { id: "subclass-feature-medic-triage-7th-level-emergency-medicine-1678", level: 7, name: "7th Level: Emergency Medicine / Stop the Flow" },
   { id: "subclass-feature-medic-triage-11th-level-touch-of-life-and-death-2148", level: 11, name: "11th Level: Touch of Life and Death" },
   { id: "subclass-feature-medic-triage-15th-level-mobile-hospital-2697", level: 15, name: "15th Level: Mobile Hospital" }
-]);
+].map(row => Object.freeze({ ...row })) );
 
 const list = collection => Array.from(collection?.values?.() ?? collection ?? []);
 const flag = (doc, key) => doc?.getFlag?.("ak5e", key) ?? doc?.flags?.ak5e?.[key];
