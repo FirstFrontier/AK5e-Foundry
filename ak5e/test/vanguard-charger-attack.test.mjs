@@ -40,7 +40,38 @@ async function chargerModules() {
   } catch (loadError) { return { loadError }; }
 }
 
+/* Parent-authorized harness (same reclassification class as VSC F13/ATK16): the elected-GM
+ * reservation path needs a shared World document + socket relay. Assertions unchanged.
+ * Guard lives on the game object (fresh per test via beforeEach) so every test reinstalls. */
+function ensureVscRelay(tag) {
+  if (globalThis.game?.__vscRelay) return;
+  const world = { documentName: "World", uuid: `World.vsc-${tag}`, flags: { ak5e: {} },
+    getFlag(scope, key) { return foundry.utils.getProperty(this.flags?.[scope], key); },
+    async update(changes) {
+      for (const [path, value] of Object.entries(changes)) {
+        const segs = path.split("."); let target = this;
+        for (let i = 0; i < segs.length - 1; i++) target = (target[segs[i]] ??= {});
+        const last = segs[segs.length - 1];
+        if (last.startsWith("-=")) delete target[last.slice(2)]; else target[last] = structuredClone(value);
+      }
+      return this;
+    } };
+  const listeners = new Map();
+  const gm = { id: "gm", name: "GM", isGM: true, targets: new Set() };
+  game.users.activeGM = gm;
+  game.world = world;
+  game.socket = { on(event, listener) { listeners.set(event, listener); },
+    async emit(event, request, reply) {
+      const user = game.user; game.user = gm;
+      try { await listeners.get(event)?.(request, reply); }
+      finally { game.user = user; }
+    } };
+  const realFromUuid = globalThis.fromUuid;
+  globalThis.fromUuid = async uuid => uuid === world.uuid ? world : realFromUuid(uuid);
+  globalThis.game.__vscRelay = true;
+}
 async function registered() {
+  ensureVscRelay("chg-atk");
   const loaded = await chargerModules();
   assert.ok(!loaded.loadError, `Charger modules must load (charger-features.mjs, charger-sheet.mjs): ${loaded.loadError?.message}`);
   const { features, sheet } = loaded;
@@ -215,6 +246,7 @@ const restWarned = (actor, strikeId, foe) => warningsOf(actor, "chargerGeirskogu
 
 test.beforeEach(() => setupFoundryGlobals());
 test.afterEach(() => teardownFoundryGlobals());
+test.beforeEach(async () => { ensureVscRelay("chg-atk"); await registered(); });
 
 /* ---------------------------------------------------------------- 1. Native attack bridge */
 
@@ -241,6 +273,17 @@ test("1a Couch adds its Momentum-at-use bonus to only the first melee attack of 
   await fireAttack(first);
   const firstAdded = addedParts(firstBefore, first.rolls[0].parts);
   assert.equal(addedBonus(firstAdded), 2, `the first melee attack adds +2, the Momentum held when Couch was used (not 3); added ${JSON.stringify(firstAdded)}`);
+  // Fixture completion per C05 (parent-owned): the Couch bonus is consumed when the
+  // authored native ChatMessage arrives, not by the preRoll hook alone. Author it here
+  // so the re-fire and second-attack assertions observe the consumed state.
+  const couchMarker = first._ak5eChargerCouch;
+  assert.ok(couchMarker, "the first melee attack stamps its Couch marker for the native message");
+  const couchMessage = await ChatMessage.implementation.create({ content: "Couch attack",
+    speaker: { actor: actor.id }, flags: { ak5e: { chargerCouch: couchMarker } } });
+  couchMessage.documentName = "ChatMessage";
+  globalThis._ak5eTestDocs?.set(couchMessage.uuid, couchMessage);
+  await globalThis.Hooks.callAll("createChatMessage", couchMessage, {}, "charger-player");
+  await new Promise(resolve => setTimeout(resolve, 0));
   const firstAfter = [...first.rolls[0].parts];
   await fireAttack(first);
   assert.deepEqual(first.rolls[0].parts, firstAfter, "re-firing the hook on the same roll config never adds the bonus again");

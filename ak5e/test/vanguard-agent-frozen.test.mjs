@@ -48,6 +48,9 @@ async function agentRuntime(level = 1) {
   api.features.registerAgentFeatureHooks();
   api.sheet.registerAgentVanguardExtension();
   const actor = agentActor(level);
+  // Fixture completion per ACP spec collateral (parent-owned): descriptor
+  // enumeration no longer initializes state, so initialize explicitly.
+  await api.features.initializeAgent(actor);
   const context = vanguardExtensionContext(actor, { branchId: "subclass-vanguard-agent", level, purpose: "controls" });
   return { actor, context, controls: vanguardOwnerControls(context) };
 }

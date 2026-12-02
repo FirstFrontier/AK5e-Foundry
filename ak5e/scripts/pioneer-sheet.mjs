@@ -2,7 +2,8 @@ import { vanguardUses } from "./vanguard-uses.mjs";
 import { confirmPlayUse, openPlayUndoList } from "./play-uses-sheet.mjs";
 import { createPlayUses, warn } from "./play-uses.mjs";
 import { need, opaqueKey } from "./operation-kernel.mjs";
-import { pioneerAuraRecipients, pioneerLiveEntries, pioneerChosenAuras, isBeneficialAura, settleAuraOverlap } from "./pioneer-features.mjs";
+import { pioneerAuraRecipients, pioneerLiveEntries, pioneerChosenAuras, isBeneficialAura, settleAuraOverlap,
+  pioneerOfferOf, pioneerAuraInvitations, usePioneerEmanation, offerPioneerAuras } from "./pioneer-features.mjs";
 import { vanguardProfile } from "./vanguard-rules.mjs";
 
 /** Owner makes an explicit choice and confirms the resulting use. */
@@ -137,7 +138,7 @@ pioneerRecipientUses.register({ targetKinds: {
     } };
   },
   choosePioneerAura(actor, state, data) {
-    const offer = actor.getFlag?.("ak5e", "pioneerAuraOffers")?.[data.offerKey] ?? actor.flags?.ak5e?.pioneerAuraOffers?.[data.offerKey];
+    const offer = pioneerOfferOf(actor, data.offerKey);
     need(offer, "This Aura offer is no longer available.");
     const sourceToken = globalThis.fromUuidSync?.(offer.sourceTokenUuid), targetToken = globalThis.fromUuidSync?.(offer.targetTokenUuid);
     need(sourceToken?.actor?.uuid === offer.sourceUuid && targetToken?.actor?.uuid === actor.uuid, "The Aura tokens are no longer available.");
@@ -163,11 +164,25 @@ pioneerRecipientUses.register({ targetKinds: {
 
 async function openRecipientAura(actor) {
   const offers = actor.getFlag?.("ak5e", "pioneerAuraOffers") ?? actor.flags?.ak5e?.pioneerAuraOffers ?? {};
-  const options = [];
+  const options = [], seen = new Set();
   for (const [key, offer] of Object.entries(offers)) {
     const token = globalThis.fromUuidSync?.(offer.sourceTokenUuid), target = globalThis.fromUuidSync?.(offer.targetTokenUuid);
     if (!token?.actor || target?.actor?.uuid !== actor.uuid || token.actor.uuid !== offer.sourceUuid) continue;
-    for (const aura of pioneerChosenAuras(token.actor)) options.push({ type: "offer", key, aura, label: `${token.name}: Aura of ${aura}` });
+    for (const aura of pioneerChosenAuras(token.actor)) {
+      const id = `${key}:${aura}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      options.push({ type: "offer", key, aura, sourceUuid: offer.sourceUuid, label: `${token.name}: Aura of ${aura}` });
+    }
+  }
+  // Canonical VSI invitations, reconstructed from the source receipt; no mirrored flag is required.
+  for (const invitation of pioneerAuraInvitations(actor)) {
+    const source = globalThis.fromUuidSync?.(invitation.sourceActorUuid);
+    const id = `${invitation.id}:${invitation.key}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    options.push({ type: "offer", key: invitation.id, aura: invitation.key, sourceUuid: invitation.sourceActorUuid,
+      useId: invitation.useId, canonical: true, label: `${source?.name ?? "Pioneer"}: Aura of ${invitation.key}` });
   }
   for (const [aura, entries] of overlappingAuras(actor)) for (const { mark } of entries) {
     const origin = globalThis.fromUuidSync?.(mark.sourceUuid);
@@ -182,9 +197,17 @@ async function openRecipientAura(actor) {
   if (action.type === "overlap") return confirmPlayUse("Choose which Aura applies", extra => pioneerRecipientUses.command(actor, "pioneerAuraSourceChoice", {
     aura: action.aura, sourceUuid: action.sourceUuid, ...extra, confirmed: true
   }, foundry.utils.randomID()));
-  return confirmPlayUse("Choose Aura", extra => pioneerRecipientUses.command(actor, "choosePioneerAura", {
+  const chosen = await confirmPlayUse("Choose Aura", extra => pioneerRecipientUses.command(actor, "choosePioneerAura", {
     offerKey: action.key, aura: action.aura, ...extra, confirmed: true
   }, foundry.utils.randomID()));
+  if (chosen && action.canonical) {
+    try {
+      const { respondPioneerAura } = await import("./pioneer-features.mjs");
+      await respondPioneerAura(actor, { sourceActorUuid: action.sourceUuid, useId: action.useId, key: action.aura,
+        choice: "accept", operationId: opaqueKey(`pioneer-aura-answer:${action.key}:${action.aura}`), confirmed: true });
+    } catch (error) { globalThis.ui?.notifications?.warn?.(error.message); }
+  }
+  return chosen;
 }
 
 const recipientHooks = new WeakSet();
@@ -222,10 +245,45 @@ export async function openPioneerApply({ actor }) {
   if (!chosen || typeof chosen !== "object" || !chosen.targets?.length) return;
   const source = sources[chosen.source]?.document;
   if (!source) return;
-  return confirmPlayUse("Apply Aura effects", extra => vanguardUses.command(actor, "pioneerAuraApply", {
-    sourceTokenUuid: source.uuid, recipients: chosen.targets.flatMap(index => tokens[index]?.document ? [{ tokenUuid: tokens[index].document.uuid, auras: [chosen.aura] }] : []),
-    ...extra, confirmed: true
-  }, foundry.utils.randomID()));
+  const recipients = chosen.targets.flatMap(index => tokens[index]?.document ? [{ tokenUuid: tokens[index].document.uuid, auras: [chosen.aura] }] : []);
+  if (!recipients.length) return;
+  const operationId = foundry.utils.randomID();
+  const result = await confirmPlayUse("Apply Aura effects", extra => vanguardUses.command(actor, "pioneerAuraApply", {
+    sourceTokenUuid: source.uuid, recipients, ...extra, confirmed: true
+  }, operationId));
+  if (!result) return result;
+  // Record the native area indicator through the canonical VSE spatial seam (follows the token, no prop) and
+  // offer the applied Auras to each creature's owner through the canonical VSI recipient seam.
+  const sceneUuid = source.parent?.uuid ?? globalThis.canvas?.scene?.uuid ?? null;
+  if (sceneUuid) {
+    try {
+      await usePioneerEmanation(actor, { sceneUuid, anchorTokenUuid: source.uuid, point: { x: Number(source.x) || 0, y: Number(source.y) || 0 } }, `${operationId}E`);
+    } catch (error) { globalThis.ui?.notifications?.warn?.(`The Aura is applied; its area indicator could not be recorded yet: ${error.message}`); }
+  }
+  try { await offerPioneerAuras(actor, operationId); } catch (error) { globalThis.ui?.notifications?.warn?.(`The Aura is applied; a recipient offer could not be recorded yet: ${error.message}`); }
+  return result;
+}
+
+/** Native area indicator for the Aura: follows the bearer token and creates no prop token. */
+export async function openPioneerEmanation({ actor }) {
+  const tokens = visibleTokens().filter(token => token.actor?.uuid === actor.uuid);
+  if (!tokens.length) throw new Error("Place a visible Pioneer token on the current scene.");
+  let token = tokens[0];
+  if (tokens.length > 1) {
+    const index = await foundry.applications.api.DialogV2.prompt({ window: { title: "Aura emanation token" }, rejectClose: false,
+      content: `<p>More than one token of this Actor is on the scene. Choose the bearer token the Aura follows.</p><label>Bearer token <select name="source">${tokens.map((candidate, at) => `<option value="${at}">${escapeText(candidate.name)}</option>`).join("")}</select></label>`,
+      ok: { label: "Continue", callback: (_event, target) => Number(target.form.elements.source.value) } });
+    if (!Number.isInteger(index) || !tokens[index]) return;
+    token = tokens[index];
+  }
+  const sceneUuid = token.document?.parent?.uuid ?? globalThis.canvas?.scene?.uuid;
+  if (!sceneUuid) throw new Error("The bearer token is not on a scene.");
+  const approved = await foundry.applications.api.DialogV2.confirm({ window: { title: "Record Aura emanation" }, rejectClose: false,
+    content: `<p>The ${pioneerChosenAuras(actor).length ? "chosen " : ""}Aura emanates from ${escapeText(token.name)} and follows that token. No prop token is created. Warnings about its radius stay on the use card.</p>`,
+    yes: { label: "Record emanation" }, no: { label: "Cancel", default: true } });
+  if (!approved) return;
+  return usePioneerEmanation(actor, { sceneUuid, anchorTokenUuid: token.document.uuid,
+    point: { x: Number(token.document.x) || 0, y: Number(token.document.y) || 0 } }, foundry.utils.randomID());
 }
 
 /** Review each active managed effect with its current range, then release the ones the owner picks (undoable). */

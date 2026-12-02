@@ -11,7 +11,9 @@ import { getOperatorSkillChoices } from "../scripts/operator-progression.mjs";
 import { executeOperatorCommand, actorOperatorSkills, getIntegratedOperatorState } from "../scripts/operator-skills.mjs";
 import { emitAk5eEvent } from "../scripts/trigger-events.mjs";
 import { vanguardUses } from "../scripts/vanguard-uses.mjs";
-import { setupFoundryGlobals, teardownFoundryGlobals, createTestActor, createTestItem, createTestCombat, triggerLongRest } from "./base-classes-fixture.mjs";
+import { setupFoundryGlobals, teardownFoundryGlobals, createTestActor, createTestItem, createTestCombat, triggerLongRest, setPropertyByPath } from "./base-classes-fixture.mjs";
+import { createPlayUses } from "../scripts/play-uses.mjs";
+import { vanguardEnabled } from "../scripts/vanguard-rules.mjs";
 
 /*
  * Adversarial challenger suite for the Vanguard Pioneer branch. Written from the source rules
@@ -658,7 +660,9 @@ test("B5 Cycle of Violence: a Creature the Pioneer reduces to 0 HP during the Sk
   assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 40, "the Skill costs 20 SP");
   await emitAk5eEvent("kill", { actorUuid: target.uuid, sourceActorUuid: bearer.uuid, hpAfter: 0, eventId: "cyc-a-kill" });
   await executeOperatorCommand(bearer, { id: "cyc-a-end", command: "end" }, player);
-  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 50, "the refund is the Vanguard level (10), not the Skill's cost");
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 40, "Skill end alone grants no SP (AC8: confirmed Recharge only)");
+  await vanguardUses.command(bearer, "pioneerCycleRefund", { activationId: "cyc-a-activate", confirmed: true }, "cyc-a-recharge");
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 50, "the confirmed refund is the Vanguard level (10), not the Skill's cost");
 });
 
 test("B5 Cycle of Violence: the refund is capped at the shared Skill Point maximum", async () => {
@@ -671,6 +675,8 @@ test("B5 Cycle of Violence: the refund is capped at the shared Skill Point maxim
   await emitAk5eEvent("kill", { actorUuid: target.uuid, sourceActorUuid: bearer.uuid, hpAfter: 0, eventId: "cyc-cap-kill" });
   await bearer.update({ "flags.ak5e.operatorSkills.points": 55 });
   await executeOperatorCommand(bearer, { id: "cyc-cap-end", command: "end" }, player);
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 55, "Skill end alone grants no SP (AC8: confirmed Recharge only)");
+  await vanguardUses.command(bearer, "pioneerCycleRefund", { activationId: "cyc-cap-activate", confirmed: true }, "cyc-cap-recharge");
   assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, fixtureMax,
     `55 + 10 would exceed the fixture maximum of ${fixtureMax}, so the refund is capped at it`);
 });
@@ -718,6 +724,8 @@ test("B5 Cycle of Violence: the refund is recorded once and a repeated refund fo
   await executeOperatorCommand(bearer, { id: "cyc-f-activate", command: "activate", data: { itemId: skill.id } }, player);
   await emitAk5eEvent("kill", { actorUuid: target.uuid, sourceActorUuid: bearer.uuid, hpAfter: 0, eventId: "cyc-f-kill" });
   await executeOperatorCommand(bearer, { id: "cyc-f-end", command: "end" }, player);
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 40, "Skill end alone grants no SP (AC8: confirmed Recharge only)");
+  await vanguardUses.command(bearer, "pioneerCycleRefund", { activationId: "cyc-f-activate", confirmed: true }, "cyc-f-recharge");
   assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 50);
   await assert.rejects(
     vanguardUses.command(bearer, "pioneerCycleRefund", { activationId: "cyc-f-activate", confirmed: true }, "cyc-f-again"),
@@ -779,4 +787,318 @@ test("B6 Breakthrough: the replacement key changes on each Long Rest, so a Long 
   const second = slotOf(actor).replacementKey;
   assert.ok(second, "the next Long Rest offers an exchange too");
   assert.notEqual(second, first, "each Long Rest has its own exchange key");
+});
+
+/* ------------- B5 cross-client confirmed refunds (stale snapshots over a shared backend) */
+
+/** A second engine over the same flag namespace models another client of the same Actor. */
+function secondClient(api) {
+  const engine = createPlayUses({ ns: "vanguardUses", label: "Vanguard", isMember: actor => vanguardEnabled(actor) });
+  const registration = api.pioneerRegistration();
+  assert.ok(registration?.plans && registration?.targetKinds, "the Pioneer plans are registered for the second client");
+  engine.register({ plans: registration.plans, targetKinds: registration.targetKinds });
+  return engine;
+}
+
+/** Play one ended, source-attributed Skill so its confirmed refund is offered. */
+async function endedRaceSkill(bearer, target, tag, player) {
+  const skill = skillItem(bearer, `Race ${tag}`, `race-${tag}`, 20, "10 Rounds");
+  await executeOperatorCommand(bearer, { id: `race-${tag}-act`, command: "activate", data: { itemId: skill.id } }, player);
+  await emitAk5eEvent("kill", { actorUuid: target.uuid, sourceActorUuid: bearer.uuid, hpAfter: 0, eventId: `race-${tag}-kill` });
+  await executeOperatorCommand(bearer, { id: `race-${tag}-end`, command: "end" }, player);
+  return skill;
+}
+
+/**
+ * Two clients of the same Actor, VSI two-client style: each engine works on its own stale snapshot
+ * taken before either refund lands, while fromUuid always resolves a fresh view of the shared
+ * persisted backend. Backend writes broadcast to every registered snapshot (Foundry propagates
+ * document updates to all clients); disposable fromUuid views stay frozen point-in-time reads, so a
+ * settlement that folds a stale snapshot instead of the fresh union demonstrably loses a gain.
+ */
+function raceBackend(bearer) {
+  const views = new Set();
+  const baseUpdate = bearer.update.bind(bearer);
+  bearer.update = async (changes = {}, options = {}) => {
+    const out = await baseUpdate(changes, options);
+    for (const view of views) {
+      for (const [path, value] of Object.entries(changes)) setPropertyByPath(view, path, structuredClone(value));
+    }
+    return out;
+  };
+  // Registered views track committed backend writes (Foundry propagates document updates to all
+  // clients); disposable fromUuid views stay frozen point-in-time reads for the stale interleaving.
+  const viewOf = (register = true) => {
+    const view = { ...bearer, flags: structuredClone(bearer.flags),
+      ownership: structuredClone(bearer.ownership), writes: [] };
+    view.update = async (changes = {}, options = {}) => {
+      await bearer.update(changes, options);
+      view.writes.push({ changes: structuredClone(changes), options });
+      return view;
+    };
+    if (register) views.add(view);
+    return view;
+  };
+  const realFromUuid = globalThis.fromUuid;
+  globalThis.fromUuid = async uuid => uuid === bearer.uuid ? viewOf(false) : realFromUuid(uuid);
+  return { viewOf, restore: () => { globalThis.fromUuid = realFromUuid; } };
+}
+
+const waitForSignal = async condition => {
+  for (let i = 0; i < 20000 && !condition(); i++) await new Promise(resolve => setImmediate(resolve));
+  assert.ok(condition(), "the racing clients deadlocked instead of converging");
+};
+const isClaimWrite = changes => Object.keys(changes ?? {})
+  .some(key => /refundclaims\.[^.]+$/i.test(key) && !key.endsWith(".settled") && !key.endsWith(".share"));
+const isSettleWrite = changes => Object.keys(changes ?? {}).some(key => key.endsWith(".settled"));
+/**
+ * Force the adversarial interleave deterministically: client B's claim waits until client A has
+ * reached settlement (so A's fold cannot have seen it), and the first settle write waits until B
+ * finished (so a stale absolute write lands last and must be healed by the fresh-union confirm).
+ */
+function gateRefundRace(bearer, staleB, signals) {
+  const baseBackendUpdate = bearer.update.bind(bearer);
+  let settleAttempts = 0;
+  bearer.update = async (changes = {}, options = {}) => {
+    if (isSettleWrite(changes)) {
+      settleAttempts += 1;
+      if (settleAttempts === 1) {
+        signals.aAtSettle = true;
+        await waitForSignal(() => signals.bDone);
+      }
+    }
+    return baseBackendUpdate(changes, options);
+  };
+  const baseBUpdate = staleB.update.bind(staleB);
+  staleB.update = async (changes = {}, options = {}) => {
+    if (isClaimWrite(changes)) await waitForSignal(() => signals.aAtSettle);
+    return baseBUpdate(changes, options);
+  };
+}
+
+test("B5 two clients confirming refunds for different ended Skills at the same time keep both gains", async () => {
+  const api = await loadPioneer(); requirePioneer(api);
+  const player = asPlayer();
+  const bearer = pioneerActor(10, { ownership: { default: 0, [player.id]: 3 }, flags: operatorFlags(80) });
+  skillItem(bearer, "Race ceiling skill", "race-ceiling", 80);   // pins the derived maximum at 80
+  const target = createTestActor({ name: "Race target", type: "npc" });
+  await endedRaceSkill(bearer, target, "a", player);
+  await endedRaceSkill(bearer, target, "b", player);
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 40, "two 20 SP activations leave 40 SP from 80");
+  // Separate stale snapshots over the shared persisted backend: neither client sees the other's
+  // writes except through a fresh fromUuid read or the broadcast of committed updates.
+  const backend = raceBackend(bearer);
+  const staleA = backend.viewOf(), staleB = backend.viewOf();
+  const other = secondClient(api);
+  const signals = { aAtSettle: false, bDone: false };
+  gateRefundRace(bearer, staleB, signals);
+  const receipts = await Promise.all([
+    vanguardUses.command(staleA, "pioneerCycleRefund", { activationId: "race-a-act", confirmed: true }, "race-refund-a"),
+    (async () => {
+      try {
+        return await other.command(staleB, "pioneerCycleRefund", { activationId: "race-b-act", confirmed: true }, "race-refund-b");
+      } finally {
+        signals.bDone = true;
+      }
+    })()
+  ]);
+  backend.restore();
+  assert.ok(receipts.every(Boolean), "both clients' confirmed refunds completed");
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60,
+    "both confirmed refunds are kept when two stale clients confirm different Skills at the same time");
+  assert.equal(vanguardUses.receipt(staleA, "race-refund-a").result.gained, 10, "the first receipt records its own gain");
+  assert.equal(other.receipt(staleB, "race-refund-b").result.gained, 10, "the second receipt records its own gain");
+  await vanguardUses.command(bearer, "undoUse", { useId: "race-refund-a" }, "race-refund-a-undo");
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 50, "undo removes only its own gain");
+  await vanguardUses.command(bearer, "undoUse", { useId: "race-refund-b" }, "race-refund-b-undo");
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 40, "undoing both returns the pool to its prior value");
+});
+
+test("B5 two clients confirming refunds at the same time never push the pool above its maximum", async () => {
+  const api = await loadPioneer(); requirePioneer(api);
+  const player = asPlayer();
+  const bearer = pioneerActor(10, { ownership: { default: 0, [player.id]: 3 }, flags: operatorFlags(80) });
+  skillItem(bearer, "Race ceiling skill", "race-ceiling", 80);
+  const target = createTestActor({ name: "Cap target", type: "npc" });
+  await endedRaceSkill(bearer, target, "c", player);
+  await endedRaceSkill(bearer, target, "d", player);
+  await bearer.update({ "flags.ak5e.operatorSkills.points": 75 });
+  const backend = raceBackend(bearer);
+  const staleA = backend.viewOf(), staleB = backend.viewOf();
+  const other = secondClient(api);
+  const signals = { aAtSettle: false, bDone: false };
+  gateRefundRace(bearer, staleB, signals);
+  await Promise.all([
+    vanguardUses.command(staleA, "pioneerCycleRefund", { activationId: "race-c-act", confirmed: true }, "race-cap-c"),
+    (async () => {
+      try {
+        await other.command(staleB, "pioneerCycleRefund", { activationId: "race-d-act", confirmed: true }, "race-cap-d");
+      } finally {
+        signals.bDone = true;
+      }
+    })()
+  ]);
+  backend.restore();
+  const points = bearer.getFlag("ak5e", "operatorSkills").points;
+  assert.equal(points, 80, "two gains that would total 95 stop at the shared maximum of 80");
+  assert.ok(points >= 0, "the pool never becomes negative");
+});
+
+test("B5 a stale whole-map operatorSkills write landing after the claim publish still keeps the refund gain", async () => {
+  const api = await loadPioneer(); requirePioneer(api);
+  const player = asPlayer();
+  const bearer = pioneerActor(10, { ownership: { default: 0, [player.id]: 3 }, flags: operatorFlags(80) });
+  skillItem(bearer, "Race ceiling skill", "race-ceiling", 80);
+  const target = createTestActor({ name: "Whole-map target", type: "npc" });
+  await endedRaceSkill(bearer, target, "w", player);
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60, "one 20 SP activation leaves 60 SP from 80");
+  // A stale client persists the whole operatorSkills map from a snapshot taken before the claim exists
+  // (the operator-skills.mjs save pattern: actor.update({ "flags.ak5e.operatorSkills": stored })). The
+  // claim lives in the sibling pioneerRefundClaims namespace, so the whole-map replace must not drop it.
+  const staleOperatorSkills = structuredClone(bearer.getFlag("ak5e", "operatorSkills"));
+  const baseUpdate = bearer.update.bind(bearer);
+  let injected = false;
+  const isWholeMapTestClaimWrite = changes => Object.keys(changes ?? {})
+    .some(key => /refundclaims\.[^.]+$/i.test(key) && !key.endsWith(".settled") && !key.endsWith(".share"));
+  bearer.update = async (changes = {}, options = {}) => {
+    const result = await baseUpdate(changes, options);
+    if (!injected && isWholeMapTestClaimWrite(changes)) {
+      injected = true;
+      await baseUpdate({ "flags.ak5e.operatorSkills": structuredClone(staleOperatorSkills) });
+    }
+    return result;
+  };
+  await vanguardUses.command(bearer, "pioneerCycleRefund", { activationId: "race-w-act", confirmed: true }, "race-wholemap");
+  bearer.update = baseUpdate;
+  assert.ok(injected, "the stale whole-map write raced the claim publish");
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 70,
+    "the refund gain survives a stale whole-map operatorSkills write landing after the claim publish");
+  const claims = bearer.getFlag("ak5e", "pioneerRefundClaims") ?? {};
+  const [key, claim] = Object.entries(claims)[0] ?? [];
+  assert.ok(key && claim?.settled === true, "the claim settled in the sibling namespace");
+  await vanguardUses.command(bearer, "undoUse", { useId: "race-wholemap" }, "race-wholemap-undo");
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60, "undo removes only its own gain");
+});
+
+for (const [reader, before] of ["pioneerRechargeOffers", "pioneerThresholds", "pioneerEmanations", "pioneerChosenAuras", "pioneerAuraInvitations", "pioneerOfferOf", "pioneerAuraRecipients"]
+  .flatMap(reader => [60, 75].map(before => [reader, before]))) {
+  test(`B5 ${reader} heals a stale whole-map overwrite AFTER settlement confirmation (base ${before}); repeated reads and replay never double`, async () => {
+    const api = await loadPioneer(); requirePioneer(api);
+    const player = asPlayer();
+    const bearer = pioneerActor(10, { ownership: { default: 0, [player.id]: 3 }, flags: operatorFlags(80) });
+    skillItem(bearer, "Late-write ceiling", "late-ceiling", 80);
+    const target = createTestActor({ name: "Late-write target", type: "npc" });
+    await endedRaceSkill(bearer, target, "late", player);
+    await bearer.update({ "flags.ak5e.operatorSkills.points": before });
+    const expected = Math.min(80, before + 10);
+    const stale = structuredClone(bearer.getFlag("ak5e", "operatorSkills"));
+    const args = { activationId: "race-late-act", confirmed: true };
+    await vanguardUses.command(bearer, "pioneerCycleRefund", args, "late-refund");
+    await flush();
+    assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, expected, "settlement and its confirmation have finished");
+    const receipt = JSON.stringify(vanguardUses.receipt(bearer, "late-refund"));
+    const claims = JSON.stringify(bearer.getFlag("ak5e", "pioneerRefundClaims"));
+    // This stale write is deliberately OUTSIDE the completed refund command, later than its confirm.
+    await bearer.update({ "flags.ak5e.operatorSkills": stale });
+    assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, before);
+    assert.equal(JSON.stringify(bearer.getFlag("ak5e", "pioneerRefundClaims")), claims, "the sibling settled claim survives");
+    const read = () => reader === "pioneerOfferOf" ? api[reader](target, "missing-offer")
+      : reader === "pioneerAuraInvitations" ? api[reader](target)
+      : reader === "pioneerAuraRecipients" ? api[reader]({ actor: bearer }, { actor: target })
+      : api[reader](bearer);
+    read();
+    await flush();
+    assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, expected, "the next Pioneer read heals the lost gain, capped at maximum");
+    const writes = bearer.writes.length;
+    for (let i = 0; i < 3; i++) read();
+    await flush();
+    assert.equal(bearer.writes.length, writes, "a settled read performs no additional write");
+    await vanguardUses.command(bearer, "pioneerCycleRefund", args, "late-refund");
+    await flush();
+    assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, expected, "same receipt replay adds nothing");
+    assert.equal(JSON.stringify(vanguardUses.receipt(bearer, "late-refund")), receipt, "repair preserves the original receipt");
+    await vanguardUses.command(bearer, "undoUse", { useId: "late-refund" }, "late-undo");
+    read();
+    await flush();
+    assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, before, "undo is not healed back into a gain");
+  });
+}
+
+async function settledReadFixture(tag) {
+  const api = await loadPioneer(); requirePioneer(api);
+  const player = asPlayer();
+  const bearer = pioneerActor(10, { ownership: { default: 0, [player.id]: 3 }, flags: operatorFlags(80) });
+  skillItem(bearer, "Guard ceiling", "read-guard-ceiling", 80);
+  const target = createTestActor({ name: "Read guard target", type: "npc" });
+  await endedRaceSkill(bearer, target, tag, player);
+  const stale = structuredClone(bearer.getFlag("ak5e", "operatorSkills"));
+  await vanguardUses.command(bearer, "pioneerCycleRefund", { activationId: `race-${tag}-act`, confirmed: true }, `${tag}-refund`);
+  await flush();
+  return { api, player, bearer, stale };
+}
+
+test("B5 read healing never resurrects a genuine later Skill spend that lands on the old base balance", async () => {
+  const { api, player, bearer } = await settledReadFixture("spent");
+  const skill = skillItem(bearer, "Later real spend", "later-spend", 10, "10 Rounds");
+  await executeOperatorCommand(bearer, { id: "later-real-spend", command: "activate", data: { itemId: skill.id } }, player);
+  await flush();
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60, "the 10 SP activation legitimately consumed the gain");
+  api.pioneerRechargeOffers(bearer);
+  await flush();
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60, "reads do not refund that spend a second time");
+});
+
+test("B5 a failed read repair retries on the next scan, without failing the synchronous view", async () => {
+  const { api, bearer, stale } = await settledReadFixture("retry-read");
+  await bearer.update({ "flags.ak5e.operatorSkills": stale });
+  const baseUpdate = bearer.update.bind(bearer);
+  let failed = false;
+  bearer.update = async (changes, options) => {
+    if (!failed && Object.hasOwn(changes, "flags.ak5e.operatorSkills.points")) {
+      failed = true;
+      throw new Error("temporary document write failure");
+    }
+    return baseUpdate(changes, options);
+  };
+  assert.deepEqual(api.pioneerRechargeOffers(bearer), []);
+  await flush();
+  assert.equal(failed, true);
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60);
+  api.pioneerRechargeOffers(bearer);
+  await flush();
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 70, "the next scan repairs the durable claim");
+});
+
+test("B5 read healing respects ownership, valid pool maximums, refunded markers and undone receipts", async () => {
+  const { api, bearer, stale } = await settledReadFixture("read-guards");
+  const claims = structuredClone(bearer.getFlag("ak5e", "pioneerRefundClaims"));
+  const key = Object.keys(claims)[0];
+  await bearer.update({ "flags.ak5e.operatorSkills": stale });
+  bearer.isOwner = false;
+  const writes = bearer.writes.length;
+  api.pioneerRechargeOffers(bearer);
+  await flush();
+  assert.equal(bearer.writes.length, writes, "an unowned read never mutates another Actor");
+  bearer.isOwner = true;
+  for (const maximum of [0, -1, 1.5, "not-a-number"]) {
+    await bearer.update({ "flags.ak5e.operatorSkills.maximum": maximum });
+    const before = bearer.writes.length;
+    api.pioneerRechargeOffers(bearer);
+    await flush();
+    assert.equal(bearer.writes.length, before, "a malformed maximum does not repair the pool");
+  }
+  await bearer.update({ "flags.ak5e.operatorSkills.maximum": 80, [`flags.ak5e.pioneerRefundClaims.${key}.refunded`]: true });
+  api.pioneerRechargeOffers(bearer);
+  await flush();
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60, "a refunded claim is not live");
+  await bearer.update({ [`flags.ak5e.pioneerRefundClaims.${key}.refunded`]: false });
+  api.pioneerRechargeOffers(bearer);
+  await flush();
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 70);
+  await vanguardUses.command(bearer, "undoUse", { useId: "read-guards-refund" }, "read-guards-undo");
+  // Even if an obsolete claim reappears, its undone source receipt prevents resurrection.
+  await bearer.update({ [`flags.ak5e.pioneerRefundClaims.${key}`]: claims[key] });
+  api.pioneerRechargeOffers(bearer);
+  await flush();
+  assert.equal(bearer.getFlag("ak5e", "operatorSkills").points, 60, "an undone receipt is not healed back");
 });

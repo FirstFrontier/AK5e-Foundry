@@ -26,6 +26,7 @@ import { spendReaction, getReactions } from "./trigger-events.mjs";
 import { requireOverrides, isPlayWarnings, resolveReading, isLocked } from "./play-undo.mjs";
 import { applyFeatureTag, tagExpiry, tagActors, registerFeatureTagExpiryHandler } from "./feature-tags.mjs";
 import { withinFeet, tokenPoint } from "./standard-bearer-rules.mjs";
+import { registerDeployableKind, previewDeployable, commitDeployable } from "./deployable-tokens.mjs";
 
 export const vanguardUses = createPlayUses({
   ns: "vanguardUses",
@@ -64,6 +65,22 @@ const tipRecord = (source, useId, target) => flag(target, vanguardUses.appliedFl
 const tempHp = target => Math.max(0, Number(target?.system?.attributes?.hp?.temp) || 0);
 const tipSnapshot = target => ({ expectedTemp: tempHp(target), expectedRevision: flag(target, TIP_REVISION) ?? null });
 const escTip = value => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// A command payload is caller data. Dependency/proof keys can only come from a validated grant, and prototype-path
+// keys must never survive into the stored receipt (the fixture's flag merge clones objects but not array members).
+const TIP_DEPENDENCY_DATA_KEYS = new Set(["parentUseId", "operatorSources", "spSnapshot"]);
+const TIP_UNSAFE_DATA_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+function sanitizedTipData(value) {
+  if (Array.isArray(value)) return value.map(entry => sanitizedTipData(entry));
+  if (!value || typeof value !== "object") return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  const clean = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (TIP_UNSAFE_DATA_KEYS.has(key) || TIP_DEPENDENCY_DATA_KEYS.has(key)) continue;
+    clean[key] = sanitizedTipData(entry);
+  }
+  return clean;
+}
 
 /** Register on every client, including clients which never initiate a Tip. */
 export function registerTipTemporaryHpHooks() {
@@ -226,14 +243,15 @@ registerFeatureTagExpiryHandler(handleTipBoundary);
  * When a call names a grant source (`data.grantKind`), that kind must be registered
  * (vanguard-extensions.mjs registerVanguardTipGrantSource), its validator must accept
  * (actor, sourceEventId, grantIndex), and no other live receipt may already hold the same
- * (kind, sourceEventId, grantIndex): an undone receipt releases the grant. A receipt that already exists
- * (operationId found, e.g. while resolving its Roll) was validated when it was created and is not re-judged.
- * A Tip without `grantKind` (an ordinary use) is unchanged.
+ * (kind, sourceEventId, grantIndex): an undone receipt releases the grant. The validator's validated
+ * enumerated fields are returned so the plan can copy dependency metadata onto the receipt. A receipt
+ * that already exists (operationId found, e.g. while resolving its Roll) was validated when it was
+ * created and is not re-judged. A Tip without `grantKind` (an ordinary use) is unchanged.
  */
 function validateTipGrant(actor, state, data, operationId) {
-  if (data.grantKind === undefined || data.grantKind === null) return;
+  if (data.grantKind === undefined || data.grantKind === null) return null;
   need(typeof data.grantKind === "string" && data.grantKind.length > 0, "The Tip of the Spear grant source is not recognised.");
-  if (operationId && state.undo.some(entry => entry.id === operationId)) return;
+  if (operationId && state.undo.some(entry => entry.id === operationId)) return null;
   need(typeof data.sourceEventId === "string" && data.sourceEventId.length > 0 && Number.isInteger(data.grantIndex) && data.grantIndex >= 1,
     "A granted Tip of the Spear use needs its source event and a whole-number grant index of at least 1.");
   const checked = checkVanguardTipGrant(data.grantKind, actor, data.sourceEventId, data.grantIndex);
@@ -241,12 +259,74 @@ function validateTipGrant(actor, state, data, operationId) {
   const live = state.undo.find(entry => entry.command === "tipOfTheSpear" && entry.status !== "undone" && entry.id !== operationId
     && entry.data?.grantKind === data.grantKind && entry.data?.sourceEventId === data.sourceEventId && entry.data?.grantIndex === data.grantIndex);
   need(!live, `That ${data.grantKind} Tip of the Spear grant (${data.sourceEventId} #${data.grantIndex}) was already used; undo the earlier use to release it.`);
+  return checked;
 }
 
 /** Operator Skill grant sources: the committed activation receipt is the grant's proof (undoing it removes the proof). */
 const committedActivation = (actor, activationId, sourceId) => (flag(actor, "operatorSkills")?.operatorEvents ?? []).some(event =>
   event.id === `${activationId}:activation` && event.activationId === activationId && event.kind === "activation"
   && event.sourceId === sourceId && event.committed === true);
+
+/** Resolve an Operator Skill Actor synchronously, mirroring the Tip grant checker: the UUID registry, then game.actors. */
+function operatorDependencyActor(uuid) {
+  if (typeof uuid !== "string" || !uuid) return null;
+  try {
+    const direct = globalThis.fromUuidSync?.(uuid);
+    if (direct) return direct;
+  } catch { /* a malformed UUID is simply unresolved */ }
+  const id = uuid.split(".").at(-1), actors = globalThis.game?.actors;
+  try { return actors?.get?.(id) ?? actors?.contents?.find?.(entry => entry?.uuid === uuid) ?? null; }
+  catch { return null; }
+}
+/** Read one Actor's ledger read-only; an unreadable or malformed ledger yields no dependency. */
+function ledgerOperatorDependent(owner, actorUuid, activationId) {
+  let undo;
+  try { undo = vanguardUses.state(owner).undo; } catch { return null; }
+  if (!Array.isArray(undo)) return null;
+  const receipt = undo.find(entry => entry && entry.status !== "undone" && Array.isArray(entry.operatorSources)
+    && entry.operatorSources.some(source => source && typeof source === "object"
+      && source.actorUuid === actorUuid && source.activationId === activationId));
+  return receipt ? { owner, receipt } : null;
+}
+/** Read-only Actor collection walk: supports a Collection/Map `.values()` and a `.contents` array. */
+function operatorDependencyActors() {
+  const actors = globalThis.game?.actors;
+  if (!actors) return [];
+  if (Array.isArray(actors)) return actors;
+  try {
+    const contents = actors.contents;
+    if (Array.isArray(contents)) return contents;
+  } catch { /* fall through to Map iteration */ }
+  try { return typeof actors.values === "function" ? [...actors.values()] : []; } catch { return []; }
+}
+/**
+ * Every live use whose recorded Operator Skill dependency names `(actorUuid, activationId)`. The undoing Actor's
+ * own ledger is read first, then every Actor in the world: an activation undo cannot cascade into another
+ * Actor's ledger, so such a dependent must block it. Read-only; each ledger read and entry is isolated.
+ * @returns {Array<{ owner: object, receipt: object }>}
+ */
+export function findLiveOperatorDependents(actorUuid, activationId) {
+  if (typeof actorUuid !== "string" || !actorUuid || typeof activationId !== "string" || !activationId) return [];
+  const found = [];
+  const own = operatorDependencyActor(actorUuid);
+  const ownDependent = own ? ledgerOperatorDependent(own, actorUuid, activationId) : null;
+  if (ownDependent) found.push(ownDependent);
+  for (const owner of operatorDependencyActors()) {
+    if (!owner || typeof owner !== "object" || owner.uuid === actorUuid) continue;
+    const dependent = ledgerOperatorDependent(owner, actorUuid, activationId);
+    if (dependent) found.push(dependent);
+  }
+  return found;
+}
+/** The first live dependent (the undoing Actor's own ledger first), or null. */
+export function findLiveOperatorDependent(actorUuid, activationId) {
+  return findLiveOperatorDependents(actorUuid, activationId)[0] ?? null;
+}
+const operatorDependentLabel = (dependent, actor) => {
+  const receipt = dependent?.receipt, owner = dependent?.owner;
+  const ownedBy = owner && owner.uuid !== actor.uuid ? ` owned by ${owner.name ?? owner.uuid}` : "";
+  return `${receipt?.command ?? "benefit"} (${receipt?.id})${ownedBy}`;
+};
 export const TIP_GRANT_KIND_LEADING_LANCE = "leading-lance", TIP_GRANT_KIND_DEVASTATING_BLOW = "devastating-blow";
 registerVanguardTipGrantSource(TIP_GRANT_KIND_LEADING_LANCE, (actor, activationId, grantIndex) =>
   [1, 2].includes(grantIndex) && committedActivation(actor, activationId, "operator-skill-vanguard-basic-leading-lance")
@@ -456,16 +536,37 @@ const CORE_PLANS = {
     const grant = state.undo.find(receipt => receipt.command === "leadingLanceSP" && receipt.eventId === activationId
       && receipt.status !== "undone");
     need(!grant, `Undo Leading Lance use ${grant?.id} first using Undo recent use, then retry this activation.`);
-    const dependent = state.undo.find(receipt => receipt.status !== "undone" && receipt.operatorSources?.some(source =>
-      source.actorUuid === actor.uuid && source.activationId === activationId));
-    need(!dependent, `Undo dependent use ${dependent?.command ?? "benefit"} (${dependent?.id}) first using Undo recent use, then retry this activation.`);
-    const current = Math.max(0, Number(operator.points) || 0), maximum = Math.max(0, Number(operator.maximum) || 0);
-    const restore = Math.max(0, Number(event.spSpent) || 0);
+    const dependent = findLiveOperatorDependent(actor.uuid, activationId);
+    need(!dependent, `Undo dependent use ${operatorDependentLabel(dependent, actor)} first using Undo recent use, then retry this activation.`);
     return { warnings: [], title: "Undo Vanguard Operator Skill activation", apply(_next, receipt) {
       receipt.activationId = activationId;
-      receipt.summary = `Undo ${event.name ?? "Vanguard Operator Skill"}; restore up to ${restore} spent Skill Points while preserving later pool changes.`;
-      receipt.result = { activationId, requestedRestore: restore };
-      return {};
+      // Re-read the durable ledger inside the serialized apply: the command is the activation undo itself, so it must
+      // remove the committed activation now (the sheet never calls a second undo on this receipt), and it must fail
+      // closed if a new dependent appeared after the preview.
+      const latest = flag(actor, "operatorSkills") ?? {}, events = latest.operatorEvents ?? [];
+      const committed = events.find(candidate => candidate.id === `${activationId}:activation`
+        && candidate.activationId === activationId && candidate.kind === "activation" && candidate.committed === true);
+      need(committed, "The committed Vanguard Operator Skill activation is no longer available to undo.");
+      const currentState = vanguardUses.state(actor);
+      const stillGranted = currentState.undo.find(candidate => candidate.command === "leadingLanceSP"
+        && candidate.eventId === activationId && candidate.status !== "undone");
+      // Re-scan every Actor's ledger: a dependent added after the preview (including one on another Actor's
+      // ledger, which this undo cannot cascade) must block the write.
+      const stillDependent = findLiveOperatorDependent(actor.uuid, activationId);
+      need(!stillDependent, `Undo dependent use ${operatorDependentLabel(stillDependent, actor)} first using Undo recent use, then retry this activation.`);
+      need(!stillGranted, `Undo Leading Lance use ${stillGranted?.id} first using Undo recent use, then retry this activation.`);
+      const points = Math.max(0, Number(latest.points) || 0), maximum = Math.max(0, Number(latest.maximum) || 0);
+      const restore = Math.max(0, Number(committed.spSpent) || 0);
+      const gained = Math.min(restore, Math.max(0, maximum - points));
+      const updates = { "flags.ak5e.operatorSkills.points": points + gained,
+        "flags.ak5e.operatorSkills.operatorEvents": events.filter(candidate => candidate.activationId !== activationId) };
+      if (latest.active?.activationId === activationId) updates["flags.ak5e.operatorSkills.active"] = null;
+      receipt.activationUndoApplied = true;
+      receipt.summary = `Undo ${committed.name ?? "Vanguard Operator Skill"}; restore up to ${restore} spent Skill Points while preserving later pool changes.`;
+      receipt.result = { activationId, requestedRestore: restore, restored: gained };
+      if (gained < restore) receipt.undoNotes = [...(receipt.undoNotes ?? []),
+        `Restored ${gained} of ${restore} Skill Points; the shared pool reached its maximum.`];
+      return updates;
     } };
   },
 
@@ -485,7 +586,7 @@ const CORE_PLANS = {
   tipOfTheSpear(actor, state, data, operationId) {
     registerTipTemporaryHpHooks();
     need(vanguardEnabled(actor), "Tip of the Spear requires the Vanguard class.");
-    validateTipGrant(actor, state, data, operationId);
+    const grant = validateTipGrant(actor, state, data, operationId);
     const warnings = [];
     const pb = Number(actor.system?.attributes?.prof ?? 2);
 
@@ -554,7 +655,11 @@ const CORE_PLANS = {
         receipt.directed = directedUse;
         receipt.choice = choice;
         receipt.proficiencyBonus = pb;
-        receipt.data = structuredClone({ ...data, target: { uuid: targetUuid, name: targetName }, targetActor: undefined });
+        // Copy only validator-validated dependency authority, before finish() commits any target. A pending/retry
+        // receipt therefore already names its parent/source activations. Caller-supplied proof is stripped below.
+        if (grant?.parentUseId !== undefined) receipt.parentUseId = grant.parentUseId;
+        if (grant?.operatorSources !== undefined) receipt.operatorSources = grant.operatorSources.map(source => ({ actorUuid: source.actorUuid, activationId: source.activationId }));
+        receipt.data = sanitizedTipData(structuredClone({ ...data, target: { uuid: targetUuid, name: targetName }, targetActor: undefined }));
 
         if (isDirected && !alreadyActive) {
           const triggerId = `${receipt.id}-directedEngagement`;
@@ -750,17 +855,200 @@ const CORE_PLANS = {
         return { "flags.ak5e.vanguard.lightspeed": { combatId, round, phase, status, firstInitiative: initiative, secondInitiative: secondTurnInit, operationId: receipt.id } };
       }
     };
+  },
+
+  /**
+   * One receipted spatial operation through the shared deployable adapter. The receipt is
+   * the only authority: its canonical `data.deployable` + `data.sourceRef` feed
+   * previewDeployable/commitDeployable, so the sheet control, the token menu, the card and
+   * undo all consume the same validated record.
+   */
+  vanguardSpatial(actor, _state, data) {
+    need(vanguardEnabled(actor), "Vanguard spatial controls require the Vanguard class.");
+    const { deployable, warnings } = spatialDeployable(data?.deployable ?? {});
+    const label = deployable.kind === "vanguardAura" ? "Vanguard aura" : "Vanguard zone";
+    return {
+      warnings,
+      title: `${label} — ${deployable.action}`,
+      apply(_next, receipt) {
+        receipt.spatial = { ...deployable };
+        need(typeof data?.previewKey === "string" && data.previewKey.length > 0 && data.previewKey.length <= 400, "A spatial preview key is required.");
+        receipt.spatialPreviewKey = data.previewKey;
+        // Persisted before any world write (B-313). Only the canonical payload survives:
+        // caller extras, prototype keys and arbitrary document patches are dropped here.
+        receipt.data = { deployable, sourceRef: { actorUuid: actor.uuid, itemId: deployable.sourceItemId ?? null } };
+        receipt.summary = deployable.action === "undo"
+          ? `${actor.name ?? "The Vanguard"} undoes the recorded ${label.toLowerCase()} operation ${deployable.targetUseId}.`
+          : `${actor.name ?? "The Vanguard"} records a ${label.toLowerCase()} ${deployable.action} (${deployable.anchorMode} reading) on scene ${deployable.sceneUuid}.`;
+        receipt.result = { ...deployable };
+        return {};
+      }
+    };
   }
 };
 
+/* ----------------------------------------------------- Vanguard spatial seam */
+
+const SPATIAL_KINDS = new Set(["vanguardAura", "vanguardZone"]);
+const SPATIAL_ACTIONS = new Set(["place", "move", "pickup", "replant", "undo"]);
+const SPATIAL_ANCHOR_MODES = new Set(["follow", "grounded"]);
+const SPATIAL_KEY = /^[A-Za-z0-9_-]{1,80}$/;
+const SPATIAL_OPERATION = /^[A-Za-z0-9_-]{1,60}$/;
+
+/** Token-emanation aura (Pioneer-shaped): follows the bearer token, NO prop document. */
+const VANGUARD_AURA_POLICY = Object.freeze({
+  isCreature: false,
+  auraRadius: 15,
+  auraColor: "#7fb3d5",
+  async derive(_source, command) {
+    if (command.mode !== "carried") throw new Error("A token-emanation aura follows its bearer token; it has no placed prop.");
+    return { documents: [], warnings: ["This aura emanates from the source token; no prop token is created."] };
+  },
+  validateTarget(context) { return context?.command?.mode === "carried"; },
+  validateRevert() { return true; },
+});
+
+/** Tactician zone: follows the source token by default (DECISIONS:2635); a grounded-fixed
+ * placement is an explicit per-use reading and only then creates one prop token. */
+const VANGUARD_ZONE_POLICY = Object.freeze({
+  isCreature: false,
+  auraRadius: 15,
+  auraColor: "#d4af37",
+  async derive(source, command) {
+    if (command.mode === "carried") return { documents: [], warnings: ["This zone follows the source token; no prop token is created."] };
+    return { documents: [{ type: "Token", data: { name: `${source?.name ?? "Vanguard"} strategic zone`, x: command.point?.x, y: command.point?.y } }] };
+  },
+  validateTarget(context) { return context?.command?.mode !== "planted" || !!context?.command?.point; },
+  validateRevert() { return true; },
+});
+
+/** Register the Vanguard spatial kinds once. Re-registration with the same policies is a no-op. */
+export function registerVanguardSpatialKinds() {
+  registerDeployableKind("vanguardAura", VANGUARD_AURA_POLICY);
+  registerDeployableKind("vanguardZone", VANGUARD_ZONE_POLICY);
+}
+
+function spatialPoint(value) {
+  need(value && typeof value === "object" && !Array.isArray(value), "A spatial point must be an {x,y} object.");
+  const x = value.x, y = value.y;
+  need(typeof x === "number" && Number.isFinite(x) && Math.abs(x) <= 1_000_000, "The spatial point x must be a finite number.");
+  need(typeof y === "number" && Number.isFinite(y) && Math.abs(y) <= 1_000_000, "The spatial point y must be a finite number.");
+  return { x, y };
+}
+
+/** The one validator for every spatial caller (sheet, token menu, card, undo). */
+function spatialDeployable(input = {}) {
+  need(input && typeof input === "object" && !Array.isArray(input), "A spatial operation requires an options object.");
+  const kind = String(input.kind ?? "");
+  need(SPATIAL_KINDS.has(kind), "Choose a registered Vanguard spatial kind.");
+  const key = String(input.key ?? "");
+  need(SPATIAL_KEY.test(key) && !key.includes("__"), "Choose a stable spatial key.");
+  const action = String(input.action ?? "");
+  need(SPATIAL_ACTIONS.has(action), "Choose a spatial action.");
+  const anchorMode = input.anchorMode ?? "follow";
+  need(SPATIAL_ANCHOR_MODES.has(anchorMode), "Choose the follow default or an explicit grounded reading.");
+  need(kind !== "vanguardAura" || anchorMode === "follow", "A token-emanation aura has no prop; only the follow reading is available.");
+  const mode = anchorMode === "grounded" ? "planted" : "carried";
+  const sceneUuid = String(input.sceneUuid ?? "").trim();
+  need(sceneUuid.length > 0 && sceneUuid.length <= 240, "Choose the target scene.");
+  const point = input.point == null ? null : spatialPoint(input.point);
+  need(action === "undo" || point, "Choose the placement point for this spatial operation.");
+  const rawRevision = input.expectedRevision == null ? 0 : input.expectedRevision;
+  need(typeof rawRevision === "number" && Number.isInteger(rawRevision) && rawRevision >= 0 && rawRevision <= 1_000_000, "The expected revision must be a non-negative integer.");
+  const anchorTokenUuid = input.anchorTokenUuid == null ? null : String(input.anchorTokenUuid).trim();
+  const targetUseId = action === "undo" ? String(input.targetUseId ?? "").trim() : null;
+  need(action !== "undo" || (targetUseId.length > 0 && targetUseId.length <= 80), "Choose the recorded spatial use to undo.");
+  const sourceItemId = input.sourceItemId == null ? null : String(input.sourceItemId).trim();
+  const warnings = [];
+  if (anchorMode === "grounded") warnings.push({ id: "grounded", text: "Grounded-fixed placement is a per-use reading; the owner default is that the zone follows the source token." });
+  if (anchorMode === "follow" && !anchorTokenUuid && action !== "undo") warnings.push({ id: "anchor-unverified", text: "The bearer token was not captured; confirm the source token on the target scene." });
+  return { deployable: {
+    kind, key, action, mode, anchorMode, sceneUuid, anchorTokenUuid, point, expectedRevision: rawRevision,
+    ...(targetUseId ? { targetUseId } : {}), ...(sourceItemId ? { sourceItemId } : {}),
+  }, warnings };
+}
+
+/** Read-only preview: no world writes, no receipt, no token. */
+export async function previewVanguardSpatial(actor, options = {}) {
+  need(actor && typeof actor === "object", "A source Actor is required.");
+  const { deployable, warnings } = spatialDeployable(options);
+  const preview = await previewDeployable(actor, {
+    kind: deployable.kind, key: deployable.key, action: deployable.action, mode: deployable.mode,
+    sceneUuid: deployable.sceneUuid, anchorTokenUuid: deployable.anchorTokenUuid ?? undefined,
+    point: deployable.point ?? undefined, expectedRevision: deployable.expectedRevision,
+  });
+  return { deployable, warnings, preview };
+}
+
+/**
+ * The single spatial entry used by the sheet control and the token menu: preview → confirmed
+ * receipt → adapter commit. A conflicting preview never writes a receipt.
+ */
+export async function useVanguardSpatial(actor, options = {}, operationId = globalThis.foundry?.utils?.randomID?.()) {
+  need(typeof operationId === "string" && SPATIAL_OPERATION.test(operationId), "A stable operation ID is required.");
+  const overrides = options?.overrides ?? [];
+  need(Array.isArray(overrides) && overrides.every(entry => typeof entry === "string" && entry.length <= 80), "Overridden warnings must be short strings.");
+  // A replay of the SAME confirmed operation never re-previews (its expected revision is now
+  // stale by construction): it re-commits the persisted receipt once, which the adapter
+  // recognises as its own last use.
+  const prior = vanguardUses.receipt(actor, operationId);
+  if (prior?.spatial && prior.status !== "undone") {
+    const commit = await commitDeployable(actor, { useId: operationId, kind: prior.spatial.kind, key: prior.spatial.key,
+      action: prior.spatial.action, previewKey: prior.spatialPreviewKey });
+    return { receipt: prior, preview: null, warnings: [], commit };
+  }
+  const { deployable, warnings, preview } = await previewVanguardSpatial(actor, options);
+  if (preview.conflicts.length) throw new Error(preview.conflicts.map(conflict => conflict.message).join(" "));
+  await vanguardUses.command(actor, "vanguardSpatial", { deployable, confirmed: true, previewKey: preview.fingerprint, ...(overrides.length ? { overrides } : {}) }, operationId);
+  const stored = vanguardUses.receipt(actor, operationId);
+  const commit = await commitDeployable(actor, { useId: operationId, kind: deployable.kind, key: deployable.key,
+    action: deployable.action, previewKey: stored?.spatialPreviewKey ?? preview.fingerprint });
+  return { receipt: vanguardUses.receipt(actor, operationId), preview, warnings, commit };
+}
+
+/** Undo through the same command: a new receipt names the recorded operation, and the adapter
+ * removes the world anchor with keep-ID semantics. */
+export async function undoVanguardSpatial(actor, { kind, key, sceneUuid, targetUseId, expectedRevision, anchorMode } = {}, operationId = globalThis.foundry?.utils?.randomID?.()) {
+  return useVanguardSpatial(actor, { kind, key, action: "undo", sceneUuid, targetUseId, expectedRevision,
+    anchorMode: anchorMode ?? "follow" }, operationId);
+}
+
+/** Canonical list for the owner undo control: receipts that carry a spatial operation. */
+export function vanguardSpatialUses(actor) {
+  return vanguardUses.state(actor).undo
+    .filter(receipt => receipt?.spatial && receipt.status !== "undone")
+    .map(receipt => ({ id: receipt.id, status: receipt.status, ...receipt.spatial }));
+}
+
 CORE_PLANS.undoOperatorActivation.undoUpdates = (owner, _state, receipt) => {
-  const latest = flag(owner, "operatorSkills") ?? {}, events = latest.operatorEvents ?? [];
+  const latest = flag(owner, "operatorSkills") ?? {};
+  // New receipts remove the activation in apply (the command is the undo). Undoing that bookkeeping receipt must not
+  // resurrect the activation: re-assert the state the applied command produced, preserving later pool changes.
+  if (receipt.activationUndoApplied === true) {
+    const updates = { "flags.ak5e.operatorSkills.points": Math.max(0, Number(latest.points) || 0),
+      "flags.ak5e.operatorSkills.operatorEvents": latest.operatorEvents ?? [] };
+    if ((receipt.flagChanges ?? []).some(change => change.path === "flags.ak5e.operatorSkills.active"))
+      updates["flags.ak5e.operatorSkills.active"] = latest.active ?? null;
+    return updates;
+  }
+  // A new-style receipt carries the applied command's result (`restored`) but not its `activationUndoApplied`
+  // marker: it was altered after the command. The legacy branch below trusts the stored activation id, so fail
+  // closed. The kernel replays the receipt's generic flagChanges before this callback, so re-assert the current
+  // pool and ledger (the state the applied branch preserves) instead of letting that replay write anything.
+  if (receipt.result?.restored !== undefined) {
+    receipt.undoNotes = [...(receipt.undoNotes ?? []), "The stored activation-undo bookkeeping was altered after it was applied; no activation state or Skill Points were restored."];
+    const updates = { "flags.ak5e.operatorSkills.points": Math.max(0, Number(latest.points) || 0),
+      "flags.ak5e.operatorSkills.operatorEvents": latest.operatorEvents ?? [] };
+    if ((receipt.flagChanges ?? []).some(change => change.path === "flags.ak5e.operatorSkills.active"))
+      updates["flags.ak5e.operatorSkills.active"] = latest.active ?? null;
+    return updates;
+  }
+  const events = latest.operatorEvents ?? [];
   const committed = events.find(candidate => candidate.id === `${receipt.activationId}:activation`
     && candidate.activationId === receipt.activationId && candidate.kind === "activation" && candidate.committed === true);
   const stillGranted = vanguardUses.state(owner).undo.some(candidate => candidate.command === "leadingLanceSP"
     && candidate.eventId === receipt.activationId && candidate.status !== "undone");
-  const dependent = vanguardUses.state(owner).undo.some(candidate => candidate.status !== "undone" && candidate.operatorSources?.some(source =>
-    source.actorUuid === owner.uuid && source.activationId === receipt.activationId));
+  const dependent = findLiveOperatorDependent(owner.uuid, receipt.activationId);
   if (!committed || stillGranted || dependent) {
     receipt.undoNotes = [...(receipt.undoNotes ?? []), stillGranted || dependent
       ? "A dependent use remains committed. Undo it using Undo recent use before retrying the activation."
@@ -777,8 +1065,39 @@ CORE_PLANS.undoOperatorActivation.undoUpdates = (owner, _state, receipt) => {
   return updates;
 };
 
+// The activation removal and its refund are applied by the command itself; undoing the receipt only marks the
+// bookkeeping undone (undoUpdates re-asserts the current pool and ledger). Hide the generic flagChange lines so the
+// preview cannot promise a restore the undo does not perform, and state the no-op explicitly.
+CORE_PLANS.undoOperatorActivation.hidesFlagChangePreview = true;
+CORE_PLANS.undoOperatorActivation.undoNotes = (_actor, _state, receipt) => receipt?.activationUndoApplied === true
+  ? ["The activation removal and Skill Point refund already happened when this command was confirmed; undoing this record changes no further pool or ledger state."]
+  : [];
+
 CORE_PLANS.approachingStorm.undoNotes = (_actor, _state, receipt) => receipt.approachingStormApplied
   ? ["The native damage roll already made with Approaching Storm remains in chat after undo."] : [];
+
+CORE_PLANS.tipOfTheSpear.undoNotes = (_actor, state, receipt) => {
+  const notes = [];
+  if (receipt.parentUseId) {
+    const parent = state.undo.find(entry => entry.id === receipt.parentUseId);
+    if (!parent) notes.push(`The recorded parent use ${receipt.parentUseId} is missing; this benefit's dependency can no longer be verified.`);
+    else if (parent.status === "undone") notes.push(`The recorded parent use ${receipt.parentUseId} was already undone; this benefit has no live parent dependency.`);
+  }
+  // Dependency loss is a fact of the world, not a licence to undo an unrelated target. Report one line per
+  // recorded activation that no longer has a matching committed activation on its named Actor.
+  for (const source of Array.isArray(receipt.operatorSources) ? receipt.operatorSources : []) {
+    const actorUuid = source?.actorUuid, activationId = source?.activationId;
+    if (typeof actorUuid !== "string" || !actorUuid || typeof activationId !== "string" || !activationId) {
+      notes.push("A recorded Operator Skill activation dependency is malformed; this benefit's dependency can no longer be verified.");
+      continue;
+    }
+    const owner = operatorDependencyActor(actorUuid), events = owner ? flag(owner, "operatorSkills")?.operatorEvents : null;
+    const committed = Array.isArray(events) && events.some(event => event?.id === `${activationId}:activation`
+      && event.activationId === activationId && event.kind === "activation" && event.committed === true);
+    if (!committed) notes.push(`The recorded Operator Skill activation dependency ${activationId}${owner ? ` on ${owner.name ?? actorUuid}` : ""} is no longer committed; this benefit's dependency can no longer be verified.`);
+  }
+  return notes;
+};
 
 CORE_PLANS.tipOfTheSpear.beforeRoll = (actor, receipt, data) => {
   if (receipt.outcome !== 2 || receipt.tipTemporaryHpReading) return;
@@ -1046,8 +1365,22 @@ CORE_PLANS.settleTipTemporaryHp.validateRevert = (source, receipt, entry, target
 // Uses and rolls go through the generic confirmed command API. No implicit
 // confirmation or programmatic dice path is exposed.
 
+// A receipt lives in a flag its owner can write. Before a public undo reverses anything, re-check that every recorded
+// target still derives from the receipt's own identity; a tampered target reference must fail closed with no writes.
+// (The kernel's local undo path has no per-entry validator hook; relayed reverts use the plan's validateRevert when present.)
+function assertUndoTipTargets(actor, data) {
+  const receipt = vanguardUses.state(actor).undo.find(entry => entry.id === data?.useId);
+  if (!receipt || receipt.command !== "tipOfTheSpear") return;
+  for (const entry of receipt.targets ?? []) {
+    if (!entry.applied && !entry.attempted) continue;
+    need(entry.uuid === receipt.targetUuid && entry.name === receipt.targetName,
+      "The recorded Tip target does not match this receipt; the undo was refused.");
+  }
+}
+
 const commandVanguardUse = vanguardUses.command;
 vanguardUses.command = async function(actor, name, data = {}, operationId, requester = game.user) {
+  if (name === "undoUse") assertUndoTipTargets(actor, data);
   const before = structuredClone(flag(actor, "operatorSkills")?.operatorEvents ?? []);
   const result = await commandVanguardUse(actor, name, data, operationId, requester);
   const after = flag(actor, "operatorSkills")?.operatorEvents ?? [];

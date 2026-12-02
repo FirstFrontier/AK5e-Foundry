@@ -2,7 +2,10 @@
 import { vanguardProfile, vanguardEnabled, vanguardState } from "./vanguard-rules.mjs";
 import { previewVanguardSetup, applyVanguardSetup } from "./vanguard-setup.mjs";
 import { vanguardChoices, previewVanguardProgression, applyVanguardProgression, inspectVanguardFields } from "./vanguard-progression.mjs";
-import { vanguardUses, recordVanguardRuling, registerTipTemporaryHpHooks, TIP_GRANT_KIND_LEADING_LANCE, TIP_GRANT_KIND_DEVASTATING_BLOW } from "./vanguard-uses.mjs";
+import { vanguardUses, recordVanguardRuling, registerTipTemporaryHpHooks, TIP_GRANT_KIND_LEADING_LANCE, TIP_GRANT_KIND_DEVASTATING_BLOW, findLiveOperatorDependents,
+  registerVanguardSpatialKinds, previewVanguardSpatial, useVanguardSpatial, undoVanguardSpatial, vanguardSpatialUses } from "./vanguard-uses.mjs";
+import { registerVanguardRecipientHooks } from "./vanguard-recipient-actions.mjs";
+import { openVanguardRecipientInbox, recipientActionRows } from "./vanguard-recipient-actions-sheet.mjs";
 import { extraAttacksCount } from "./vanguard-features.mjs";
 import { confirmPlayUse, openPlayUndoList, renderPlayUseCard, refreshChatMessages, registerPlayUseCardRefresh } from "./play-uses-sheet.mjs";
 import { isLocked } from "./play-undo.mjs";
@@ -108,10 +111,88 @@ export async function useGrantedTip(actor, target, id, extra = {}) {
     content: `<p>Confirm one granted Tip use by ${esc(actor.name)} on ${esc(target.name)}. The recipient still chooses any required native die results.</p>`,
     yes: { label: "Confirm Tip use" }, no: { label: "Cancel", default: true } });
   if (!approved) return null;
+  // The explicit dialog above is the §2 confirmation. Pass confirmed:true so the shared
+  // wrapper does not ask a second time; warnings are still evaluated and offered Use anyway.
   return confirmPlayUse("Tip of the Spear", options => vanguardUses.command(actor, "tipOfTheSpear", {
     ...options, ...extra, target, confirmed: true,
     ...(choice === null ? {} : { directed: true, choice })
-  }, operationId));
+  }, operationId), { confirmed: true });
+}
+
+/* --------------------------------------------------- spatial zone / aura seam */
+
+const spatialSceneUuid = token => token?.document?.parent?.uuid ?? globalThis.canvas?.scene?.uuid ?? globalThis.game?.scenes?.active?.uuid ?? null;
+const spatialTokenPoint = token => token ? { x: Number(token.document?.x ?? token.x) + 50, y: Number(token.document?.y ?? token.y) + 50 } : null;
+
+/**
+ * Sheet control and token menu share this one entry: preview → single confirm → the same
+ * `vanguardSpatial` receipt → the shared deployable commit. Cancel writes nothing.
+ */
+export async function openVanguardSpatial(actor, { token = null } = {}) {
+  if (!actor?.isOwner) throw new Error("Spatial controls are available to the Actor's owner.");
+  registerVanguardSpatialKinds();
+  const scene = spatialSceneUuid(token);
+  if (!scene) throw new Error("Open a scene before placing a Vanguard aura or zone.");
+  const target = token ?? targetToken();
+  const point = spatialTokenPoint(target) ?? { x: 0, y: 0 };
+  const selected = await foundry.applications.api.DialogV2.wait({
+    window: { title: `Vanguard spatial control — ${actor.name}` }, position: { width: 560 }, rejectClose: false,
+    content: `<p>The owner default is that a zone follows the source token (DECISIONS:2635) and a Pioneer-shaped aura always emanates from it, creating no prop. A grounded-fixed placement is an explicit per-use reading.</p>
+      <label>Kind <select name="kind"><option value="vanguardZone">Strategic zone</option><option value="vanguardAura">Aura (token emanation, no prop)</option></select></label>
+      <label>Reading <select name="anchorMode"><option value="follow">Follow the source token (default)</option><option value="grounded">Grounded-fixed placement (per-use)</option></select></label>
+      <label>Action <select name="action"><option value="place">Place</option><option value="replant">Replant</option><option value="move">Move</option><option value="pickup">Pick up</option></select></label>
+      <label>Key <input name="key" type="text" value="zone-1" maxlength="80" required></label>
+      <p>Anchor: ${esc(target?.name ?? actor.name)} · scene ${esc(scene)}</p>`,
+    buttons: [{ action: "confirm", label: "Review and confirm", default: true, callback: (_event, button) => {
+      const form = button.form;
+      if (form.reportValidity && !form.reportValidity()) return false;
+      return { kind: form.elements.kind.value, anchorMode: form.elements.anchorMode.value,
+        action: form.elements.action.value, key: form.elements.key.value };
+    } }, { action: "cancel", label: "Cancel", callback: () => false }],
+  });
+  if (!selected || typeof selected !== "object") return null;
+  const records = globalThis.game?.actors?.get?.(actor.id)?.flags?.ak5e?.deployables?.records ?? {};
+  const options = { ...selected, sceneUuid: scene, point, anchorTokenUuid: target?.document?.uuid ?? null,
+    expectedRevision: Number(records?.[selected.key]?.revision ?? 0) };
+  const { preview, warnings } = await previewVanguardSpatial(actor, options);
+  const lines = [...preview.conflicts.map(conflict => `Blocked: ${conflict.message}`),
+    ...preview.warnings.map(warning => typeof warning === "string" ? warning : warning.message ?? warning.text ?? String(warning))];
+  const approved = await foundry.applications.api.DialogV2.confirm({
+    window: { title: `Confirm ${selected.action} — ${selected.kind}` }, rejectClose: false,
+    content: `<p>${esc(actor.name)} · ${esc(selected.anchorMode)} reading · scene ${esc(scene)}</p>${lines.length ? `<ul role="status">${lines.map(line => `<li>${esc(line)}</li>`).join("")}</ul>` : ""}<p>Confirm to record one receipted operation and commit the world anchor.</p>`,
+    yes: { label: "Confirm" }, no: { label: "Cancel", default: true },
+  });
+  if (!approved) return null;
+  const overrideIds = [...new Set([...warnings.map(warning => warning.id), ...preview.warnings.map(warning => warning?.id).filter(Boolean)])];
+  return useVanguardSpatial(actor, { ...options, overrides: overrideIds }, foundry.utils.randomID());
+}
+
+/** Token-context entry: the identical function, so sheet and token menu cannot diverge. */
+export async function openVanguardSpatialFromToken(token) {
+  const actor = token?.actor;
+  if (!actor?.isOwner) return null;
+  return openVanguardSpatial(actor, { token });
+}
+
+/** Owner undo control for recorded spatial operations. */
+export async function openVanguardSpatialUndo(actor) {
+  const uses = vanguardSpatialUses(actor);
+  if (!uses.length) throw new Error("There is no recorded spatial operation to undo.");
+  const selected = await foundry.applications.api.DialogV2.wait({
+    window: { title: `Undo a spatial operation — ${actor.name}` }, rejectClose: false,
+    content: `<label>Operation <select name="use">${uses.map(use => `<option value="${esc(use.id)}">${esc(use.id)} — ${esc(use.kind)} ${esc(use.key)} (${esc(use.action)})</option>`).join("")}</select></label>`,
+    buttons: [{ action: "undo", label: "Undo", default: true, callback: (_event, button) => button.form?.elements?.use?.value ?? false },
+      { action: "cancel", label: "Cancel", callback: () => false }],
+  });
+  if (!selected) return null;
+  const use = uses.find(candidate => candidate.id === selected);
+  if (!use) return null;
+  const approved = await foundry.applications.api.DialogV2.confirm({ window: { title: "Confirm spatial undo" }, rejectClose: false,
+    content: `<p>Undo ${esc(use.action)} of ${esc(use.kind)} ${esc(use.key)}? The world anchor is removed with keep-ID semantics and the receipt stays public.</p>`,
+    yes: { label: "Undo" }, no: { label: "Cancel", default: true } });
+  if (!approved) return null;
+  return undoVanguardSpatial(actor, { kind: use.kind, key: use.key, sceneUuid: use.sceneUuid,
+    targetUseId: use.id, expectedRevision: Number(use.expectedRevision ?? 0), anchorMode: use.anchorMode }, foundry.utils.randomID());
 }
 
 async function resolveOperatorSkillTrigger(actor, item, origin) {
@@ -228,6 +309,9 @@ export async function openVanguardControls(actor) {
        <button type="button" data-action="quickOffTheMark">Quick off the Mark: choose +PB for next Initiative roll</button>
        <button type="button" data-action="attackAction">Attack Action procedure</button>
        <button type="button" data-action="tip">Tip of the Spear</button>
+       <button type="button" data-action="spatial">Place or follow a strategic zone / aura</button>
+       <button type="button" data-action="spatialUndo">Undo a zone or aura operation</button>
+       <button type="button" data-action="recipients">Recipient actions${recipientActionRows(actor).length ? ` (${recipientActionRows(actor).length})` : ""}</button>
        <button type="button" data-action="nimble">Record Nimble hit</button>
        <button type="button" data-action="clearTurnProtection">Clear end-of-turn records</button>
        <button type="button" data-action="uncanny">Uncanny Dodge</button>
@@ -281,6 +365,9 @@ export async function openVanguardControls(actor) {
             buttons: [{ action: "close", label: "Close" }] });
         }
         if (action === "undo") return await openPlayUndoList(vanguardUses, actor);
+        if (action === "spatial") return await openVanguardSpatial(actor);
+        if (action === "spatialUndo") return await openVanguardSpatialUndo(actor);
+        if (action === "recipients") return await openVanguardRecipientInbox(actor);
         const token = targetToken();
         const target = token?.actor;
         const operationId = foundry.utils.randomID();
@@ -321,9 +408,16 @@ export async function openVanguardControls(actor) {
           const dependencies = vanguardUses.state(actor).undo.filter(receipt => receipt.status !== "undone" && (
             receipt.command === "leadingLanceSP" && receipt.eventId === selected || receipt.operatorSources?.some(source => source.actorUuid === actor.uuid && source.activationId === selected)
           )).reverse();
-          if (dependencies.length) {
+          // The command also refuses a dependent recorded on another Actor's ledger; list those too.
+          const foreign = findLiveOperatorDependents(actor.uuid, selected)
+            .filter(dependent => dependent.owner?.uuid !== actor.uuid);
+          if (dependencies.length || foreign.length) {
+            const listed = [
+              ...dependencies.map(receipt => `${receipt.command} — ${receipt.id}`),
+              ...foreign.map(dependent => `${dependent.receipt.command} — ${dependent.receipt.id} (on ${dependent.owner?.name ?? dependent.owner?.uuid})`)
+            ];
             const next = await foundry.applications.api.DialogV2.wait({ window: { title: "Undo dependent uses first" }, rejectClose: false,
-              content: `<p>Undo these dependent uses in the order shown, then retry the activation undo:</p><ol>${dependencies.map(receipt => `<li>${esc(receipt.command)} — ${esc(receipt.id)}</li>`).join("")}</ol>`,
+              content: `<p>Undo these dependent uses in the order shown, then retry the activation undo:</p><ol>${listed.map(line => `<li>${esc(line)}</li>`).join("")}</ol>`,
               buttons: [{ action: "list", label: "Open recent uses", callback: () => true }, { action: "cancel", label: "Cancel", default: true, callback: () => false }] });
             if (next) return await openPlayUndoList(vanguardUses, actor);
             return;
@@ -378,8 +472,25 @@ export function refreshVanguardCards() {
 
 export function registerVanguardSheetHooks() {
   registerTipTemporaryHpHooks();
+  // The shared deployable adapter and the recipient API are idempotent per game/client;
+  // one call site keeps registration out of any new bootstrap writer.
+  registerVanguardSpatialKinds();
+  registerVanguardRecipientHooks();
   if (installed) return;
   installed = true;
+  const tokenSpatialControl = controls => {
+    if (!Array.isArray(controls) || controls.some(control => control.action === "ak5eVanguardSpatial")) return;
+    controls.push({ action: "ak5eVanguardSpatial", icon: "fa-solid fa-draw-polygon", label: "Vanguard zone / aura",
+      ownership: "OWNER", visible: token => !!token?.actor?.isOwner,
+      onClick: () => openVanguardSpatialFromToken(globalThis.canvas?.tokens?.controlled?.[0]) });
+  };
+  // Sheet and token menu reach the same command/receipt/undo through these controls.
+  Hooks.on("getHeaderControlsToken", (_app, controls) => tokenSpatialControl(controls));
+  Hooks.on("getTokenContextMenu", (_app, entries) => {
+    if (!Array.isArray(entries) || entries.some(entry => entry.callback === openVanguardSpatialFromToken)) return;
+    entries.push({ name: "Vanguard zone / aura", icon: "<i class=\"fa-solid fa-draw-polygon\"></i>",
+      condition: token => !!token?.actor?.isOwner, callback: openVanguardSpatialFromToken });
+  });
   Hooks.on("getHeaderControlsApplicationV2", (app, controls) => {
     const actor = actors(app);
     if (!actor?.isOwner || !vanguardProfile(actor).applicable || controls.some(control => control.action === "ak5eVanguard")) return;

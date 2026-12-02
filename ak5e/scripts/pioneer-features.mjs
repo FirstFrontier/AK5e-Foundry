@@ -2,21 +2,30 @@
 import { registerVanguardExtension, registerVanguardTipGrantSource } from "./vanguard-extensions.mjs";
 import { CHAPTER_FOUR_EQUIPMENT } from "./chapter-four-content.mjs";
 import { CHAPTER_THREE_CLASSES } from "./chapter-three-content.mjs";
-import { vanguardUses } from "./vanguard-uses.mjs";
+import { vanguardUses, registerVanguardSpatialKinds, useVanguardSpatial, undoVanguardSpatial, vanguardSpatialUses } from "./vanguard-uses.mjs";
+import { registerVanguardRecipientActionKind, offerVanguardRecipientAction, respondVanguardRecipientAction,
+  getVanguardRecipientActions } from "./vanguard-recipient-actions.mjs";
 import { vanguardProfile, vanguardState } from "./vanguard-rules.mjs";
 import { warn } from "./play-uses.mjs";
 import { onAk5eEvent } from "./trigger-events.mjs";
 import { need, opaqueKey, esc } from "./operation-kernel.mjs";
 import { openPioneerAura, openPioneerThreshold, openPioneerRecipients, openPioneerCycleManual, openPioneerOffer, registerPioneerRecipientHooks,
-  openPioneerApply, openPioneerLive, openPioneerDamage, openPioneerTip, runPioneerRest } from "./pioneer-sheet.mjs";
+  openPioneerApply, openPioneerLive, openPioneerDamage, openPioneerTip, openPioneerEmanation, runPioneerRest } from "./pioneer-sheet.mjs";
 import { tokenPoint, withinFeet } from "./standard-bearer-rules.mjs";
 
 const BRANCH = "subclass-vanguard-pioneer";
+/** Recipient-action and spatial kinds are canonical VSI/VSE outputs, consumed directly. */
+export const PIONEER_AURA_OFFER_KIND = "pioneer-auraOffer";
+const PIONEER_SPATIAL_KIND = "vanguardAura";
+const PIONEER_EMANATION_KEY = /^pioneerAura-[0-9a-f]{16}$/;
 const heavyWeapons = CHAPTER_FOUR_EQUIPMENT.filter(entry => entry.kind === "weapon" && entry.tableData?.category === "Heavy Melee Weapons");
 const elite = CHAPTER_THREE_CLASSES.filter(entry => entry.operatorSkill?.tier === "Elite" &&
   ["Guard", "Defender", "Marksman", "Specialist", "Vanguard"].includes(entry.parentClass));
 const hooked = new WeakSet(), restIds = new WeakMap();
 let killHandlerInstalled = false;
+/** The last registered Pioneer plan map, exposed so a second engine can model another client in race tests. */
+let registered = null;
+export function pioneerRegistration() { return registered; }
 const options = entries => entries.map(entry => ({ value: entry.id, label: entry.name }));
 const startingAuras = ["Clarity", "Liberation", "Protection", "Punishment", "Purity", "Infirmity", "Violence"];
 const allAuras = level => [...startingAuras, ...(level >= 10 ? ["Pressure", "Shadows", "Vigilance"] : [])];
@@ -81,6 +90,38 @@ const effectsOf = actor => list(actor?.effects);
 const markedEffects = (actor, predicate = () => true) => effectsOf(actor).filter(effect => { const mark = marker(effect); return mark && predicate(mark, effect); });
 const chosenSourceFor = (target, aura) => target.flags?.ak5e?.pioneerAuraChosen?.[aura] ?? target.getFlag?.("ak5e", "pioneerAuraChosen")?.[aura];
 
+/** Conditions Aura of Clarity suspends while the creature stays inside the Aura. */
+const CLARITY_CONDITIONS = new Set(["charmed", "frightened"]);
+const suspendedBy = effect => effect?.flags?.ak5e?.pioneerAuraSuspended ?? effect?.getFlag?.("ak5e", "pioneerAuraSuspended") ?? null;
+const hasStatus = (effect, names) => [...(effect?.statuses ?? [])].some(status => names.has(status));
+
+/**
+ * Aura of Clarity suspends, never deletes, an existing Charmed or Frightened Condition. The suspension is stamped with
+ * the use that caused it so the matching release re-enables exactly those Conditions and nothing else.
+ */
+async function suspendClarityConditions(source, useId, target) {
+  const suspended = [];
+  for (const effect of effectsOf(target)) {
+    const mark = suspendedBy(effect);
+    if (effect.disabled || mark || !hasStatus(effect, CLARITY_CONDITIONS)) continue;
+    if (typeof effect.update !== "function") continue;
+    await effect.update({ disabled: true, "flags.ak5e.pioneerAuraSuspended": { useId, aura: "Clarity", sourceUuid: source.uuid } });
+    suspended.push(effect.id ?? effect._id);
+  }
+  return suspended;
+}
+async function restoreClarityConditions(useId, target) {
+  let restored = 0;
+  for (const effect of effectsOf(target)) {
+    const mark = suspendedBy(effect);
+    if (!effect.disabled || mark?.useId !== useId || mark?.aura !== "Clarity") continue;
+    if (typeof effect.update !== "function") continue;
+    await effect.update({ disabled: false, "flags.ak5e.pioneerAuraSuspended": null });
+    restored += 1;
+  }
+  return restored;
+}
+
 /**
  * When the same Aura reaches a creature from several Pioneers only one applies. Beneficial: the creature's recorded choice,
  * else the earliest. Negative: the worst (largest Proficiency Bonus), else the earliest. Only managed effects are touched;
@@ -108,6 +149,8 @@ function auraEffectData(source, aura, pb, useId) {
 /** Create (idempotently) one managed Aura effect on a recipient. The payload comes from the Aura table, never from a receipt. */
 async function ensureAuraEffect(source, useId, entry, target) {
   need(allAuras(20).includes(entry.aura) && Number.isInteger(entry.pb) && entry.pb >= 1 && entry.pb <= 9, "That is not a Pioneer Aura effect.");
+  if (entry.aura === "Clarity" && !markedEffects(target, mark => mark.sourceUuid === source.uuid && mark.useId === useId && mark.aura === "Clarity").length)
+    await suspendClarityConditions(source, useId, target);
   if (!markedEffects(target, mark => mark.sourceUuid === source.uuid && mark.useId === useId && mark.aura === entry.aura).length)
     await target.createEmbeddedDocuments("ActiveEffect", [auraEffectData(source, entry.aura, entry.pb, useId)]);
   await settleAuraOverlap(target, entry.aura);
@@ -116,6 +159,7 @@ async function ensureAuraEffect(source, useId, entry, target) {
 async function removeAuraEffect(source, useId, entry, target) {
   const ids = markedEffects(target, mark => mark.sourceUuid === source.uuid && mark.useId === useId && mark.aura === entry.aura).map(effect => effect.id);
   if (ids.length) await target.deleteEmbeddedDocuments("ActiveEffect", ids);
+  if (entry.aura === "Clarity") await restoreClarityConditions(useId, target);
   await settleAuraOverlap(target, entry.aura);
   return { removed: ids.length };
 }
@@ -138,6 +182,20 @@ const targetKinds = {
       return ensureAuraEffect(source, entry.effectUseId, entry, target);
     },
     preview: (_source, _receipt, entry) => `${entry.name}: restores the managed Aura of ${entry.aura} effect that this release ended.`
+  },
+  /** Cycle of Violence refills the shared Operator Skill Point pool. It runs after the receipt is saved so a
+   * concurrent refund's claim is already merged, and it writes only the folded total of those claims. */
+  operatorSkillPointRefund: {
+    local: true,
+    async apply(source, _useId, entry, target) {
+      need(target?.uuid === source?.uuid, "Skill Point refunds only change the Pioneer's own pool.");
+      return settleRefundClaims(target, entry.maximum, entry.key);
+    },
+    // The claim and its allocated share are read (and cleared) by the plan's undoUpdates, so a refund whose
+    // gain was folded by another client's settle still reverses correctly here.
+    revert: () => ({ pool: true }),
+    preview: (_source, _receipt, entry) => (entry.before === undefined ? "Skill Points: applies this confirmed refund."
+      : `Skill Points: restores ${Math.max(0, wholeNumber(entry.expected) - wholeNumber(entry.before))} SP (capped at the shared maximum).`)
   }
 };
 /** Re-checked on the GM client before another player's Creature is changed, and before it is reversed. */
@@ -153,6 +211,119 @@ function validatePioneerTarget(source, receipt, entry, target) {
 function validatePioneerRevert(source, _receipt, entry, target) {
   if (vanguardProfile(source).branchId !== BRANCH || entry.uuid !== target.uuid) return false;
   return entry.kind === "pioneerAuraRelease" ? releaseOrigin(source, entry) : entry.kind === "pioneerAuraEffect" && allAuras(20).includes(entry.aura);
+}
+
+/* ------------------------------------- canonical VSI recipient and VSE spatial seams */
+let recipientKindGame = null, recipientKindRegistered = false;
+/** Register the Aura-offer recipient kind once per game registry (the registry resets with `game`). */
+function registerPioneerOfferKind() {
+  if (recipientKindGame === globalThis.game && recipientKindRegistered) return;
+  recipientKindGame = globalThis.game;
+  recipientKindRegistered = true;
+  registerVanguardRecipientActionKind(PIONEER_AURA_OFFER_KIND, {
+    choices: [{ value: "accept", label: "Review the Aura and choose an effect" }, { value: "decline", label: "Decline" }],
+    derive(source, { receipt, kind }) {
+      need(vanguardProfile(source).branchId === BRANCH && ["pioneerAuraApply", "pioneerAuraOffer"].includes(receipt?.command),
+        "That use is not a Pioneer Aura offer.");
+      need(kind === PIONEER_AURA_OFFER_KIND, "The recipient kind does not match the recorded Aura offer.");
+      return { action: { name: PIONEER_AURA_OFFER_KIND, label: "Review Pioneer Aura", reaction: false,
+        tags: [`source:${source.uuid}`, `kind:${PIONEER_AURA_OFFER_KIND}`] }, warnings: [] };
+    },
+    validateTarget(context) {
+      const invitation = context?.invitation;
+      return Boolean(invitation && invitation.kind === PIONEER_AURA_OFFER_KIND && invitation.action?.name === PIONEER_AURA_OFFER_KIND);
+    },
+    validateRevert() { return true; }
+  });
+}
+/** Exported for the sheet and for the bootstrap test: registration is idempotent. */
+export function registerPioneerAuraRecipientKind() { registerPioneerOfferKind(); }
+
+/** Offer a recorded Aura use to one creature's owner through the canonical VSI recipient API. */
+export async function offerPioneerAura(actor, { useId, key, recipientActorUuid } = {}) {
+  need(vanguardProfile(actor).branchId === BRANCH, "Auramancy offers belong to a Pioneer.");
+  healRefundsOnRead(actor);
+  registerPioneerOfferKind();
+  return offerVanguardRecipientAction(actor, { useId, key, recipientActorUuid, kind: PIONEER_AURA_OFFER_KIND });
+}
+/** Offer every creature of a recorded application, one deterministic invitation per Aura. */
+export async function offerPioneerAuras(actor, useId) {
+  healRefundsOnRead(actor);
+  const receipt = vanguardUses.receipt(actor, useId);
+  need(receipt?.command === "pioneerAuraApply" && receipt.status !== "undone", "Offer Aura effects from a recorded application.");
+  const offers = [], seen = new Set();
+  for (const target of receipt.targets ?? []) {
+    if (target.kind !== "pioneerAuraEffect" || !target.uuid || !allAuras(20).includes(target.aura)) continue;
+    const k = `${target.aura}:${target.uuid}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    offers.push(await offerPioneerAura(actor, { useId, key: target.aura, recipientActorUuid: target.uuid }));
+  }
+  return offers;
+}
+/** The recipient owner's confirmed answer through the canonical VSI API. */
+export async function respondPioneerAura(recipientActor, { sourceActorUuid, useId, key, choice, operationId, confirmed, overrideWarnings = [] } = {}) {
+  registerPioneerOfferKind();
+  return respondVanguardRecipientAction(recipientActor, { sourceActorUuid, useId, key, choice, operationId, confirmed, overrideWarnings });
+}
+/** Canonical, restart-reconstructable inbox of Aura offers for a creature. */
+export function pioneerAuraInvitations(actor) {
+  healRefundsOnScan(actor);
+  return getVanguardRecipientActions(actor).filter(invitation => invitation.kind === PIONEER_AURA_OFFER_KIND);
+}
+/**
+ * Resolve one Aura offer for a recipient. A legacy recorded offer is read from the target's flag; a canonical
+ * VSI invitation is reconstructed from the source receipt, so the recipient needs no mirrored token record.
+ */
+export function pioneerOfferOf(actor, offerKey) {
+  need(typeof offerKey === "string" && offerKey.length > 0 && offerKey.length <= 80, "Choose an Aura offer.");
+  healRefundsOnScan(actor);
+  const legacy = actor.getFlag?.("ak5e", "pioneerAuraOffers")?.[offerKey] ?? actor.flags?.ak5e?.pioneerAuraOffers?.[offerKey];
+  if (legacy && typeof legacy === "object") return legacy;
+  const invitation = pioneerAuraInvitations(actor).find(entry => entry.id === offerKey);
+  if (!invitation) return null;
+  const source = globalThis.fromUuidSync?.(invitation.sourceActorUuid);
+  const receipt = source ? vanguardUses.receipt(source, invitation.useId) : null;
+  if (!receipt || receipt.status === "undone" || receipt.command !== "pioneerAuraApply") return null;
+  const entry = (receipt.targets ?? []).find(target => target.kind === "pioneerAuraEffect" && target.uuid === actor.uuid && target.aura === invitation.key);
+  if (!entry?.tokenUuid) return null;
+  return { sourceUuid: invitation.sourceActorUuid, sourceTokenUuid: receipt.data?.sourceTokenUuid, targetTokenUuid: entry.tokenUuid,
+    targetUuid: actor.uuid, aura: invitation.key, invitationId: invitation.id };
+}
+
+/** Stable key of one token-following Aura emanation (no prop document is ever created). */
+export function pioneerEmanationKey(anchorTokenUuid) {
+  need(typeof anchorTokenUuid === "string" && anchorTokenUuid.trim(), "Choose the bearer token for the Aura emanation.");
+  const key = `pioneerAura-${opaqueKey(anchorTokenUuid.trim())}`;
+  need(PIONEER_EMANATION_KEY.test(key), "The bearer token does not produce a stable Aura emanation key.");
+  return key;
+}
+/**
+ * Record the native 15/30-foot emanation: it follows the bearer token and creates NO prop token. The
+ * canonical VSE spatial receipt is the single world anchor consumed by sheet and token menu.
+ */
+export async function usePioneerEmanation(actor, { sceneUuid, anchorTokenUuid, point } = {}, operationId) {
+  need(vanguardProfile(actor).branchId === BRANCH, "Auramancy requires the Pioneer branch.");
+  need(typeof sceneUuid === "string" && sceneUuid.trim().length > 0, "Choose the scene the Aura emanates on.");
+  const key = pioneerEmanationKey(anchorTokenUuid);
+  registerVanguardSpatialKinds();
+  return useVanguardSpatial(actor, { kind: PIONEER_SPATIAL_KIND, key, action: "place", anchorMode: "follow",
+    sceneUuid: sceneUuid.trim(), anchorTokenUuid: anchorTokenUuid.trim(), point: point ?? null }, operationId);
+}
+/** Canonical list of live Aura emanations for the owner's controls and undo. */
+export function pioneerEmanations(actor) {
+  healRefundsOnRead(actor);
+  const latest = new Map();
+  for (const use of vanguardSpatialUses(actor))
+    if (use.kind === PIONEER_SPATIAL_KIND && PIONEER_EMANATION_KEY.test(String(use.key ?? ""))) latest.set(use.key, use);
+  return [...latest.values()].filter(use => use.action !== "undo");
+}
+/** Remove the recorded emanation anchor through the same spatial command and receipt. */
+export async function undoPioneerEmanation(actor, { key, sceneUuid, targetUseId, expectedRevision } = {}, operationId) {
+  need(vanguardProfile(actor).branchId === BRANCH, "Auramancy requires the Pioneer branch.");
+  need(PIONEER_EMANATION_KEY.test(String(key ?? "")), "Choose a recorded Pioneer emanation.");
+  registerVanguardSpatialKinds();
+  return undoVanguardSpatial(actor, { kind: PIONEER_SPATIAL_KIND, key, sceneUuid, targetUseId, expectedRevision, anchorMode: "follow" }, operationId);
 }
 
 /** The Auras a Pioneer currently has chosen (choices whose threshold vanished are ignored). */
@@ -175,12 +346,13 @@ const orphanChoiceIds = (actor, state = vanguardUses.state(actor)) =>
 const isIncapacitated = actor => Boolean(actor?.statuses?.has?.("incapacitated")) || effectsOf(actor).some(effect => !effect.disabled && effect.statuses?.has?.("incapacitated"));
 
 /**
- * Read current token geometry and status; no Actor, roll, or effect is changed.
+ * Read current token geometry and status; no Aura effect or roll is changed.
  * `lenient` keeps the answer usable when the Aura is off, the bearer is Incapacitated or distance cannot be verified
  * (those become warnings the owner may override) instead of returning no effects.
  */
 export function pioneerAuraRecipients(sourceToken, recipientToken, { lenient = false } = {}) {
   const source = sourceToken?.actor, recipient = recipientToken?.actor;
+  healRefundsOnRead(source);
   const profile = vanguardProfile(source);
   if (!source || !recipient || profile.branchId !== BRANCH) return { eligible: false, effects: [], warnings: ["Choose Pioneer and recipient tokens."] };
   const state = vanguardUses.state(source).data.pioneerAura ?? {};
@@ -217,6 +389,7 @@ export function pioneerAuraRecipients(sourceToken, recipientToken, { lenient = f
  * resetting the count (`counterResets`) restarts the remainder after the activation it names.
  */
 export function pioneerThresholds(actor, { resets } = {}) {
+  healRefundsOnRead(actor);
   const events = getFlag(actor, "operatorSkills")?.operatorEvents ?? [];
   const resetAfter = new Set((resets ?? vanguardUses.state(actor).data.pioneerAura?.counterResets ?? []).map(reset => reset.afterEventId));
   const grants = [], seen = new Set();
@@ -240,6 +413,221 @@ export function pioneerThresholds(actor, { resets } = {}) {
 }
 
 /* ------------------------------------------------------------ Tip of the Spear grants */
+/** A confirmed refund is a shared-pool gain from one ended Skill. Every gain is published as its own
+ * dotted claim key before any balance write, so Foundry's recursive flag merge keeps concurrent claims
+ * instead of letting one client's whole-balance write overwrite another's.
+ *
+ * Claims live in a sibling flag namespace (`flags.ak5e.pioneerRefundClaims`), NOT inside
+ * `flags.ak5e.operatorSkills`: operator-skills.mjs persists the whole operatorSkills map from a
+ * plan-time snapshot (`actor.update({ "flags.ak5e.operatorSkills": stored })`), which replaces every
+ * nested key and would drop a concurrently published dotted claim before the settle fresh read.
+ * A sibling root survives whole-map operatorSkills replaces because Foundry merges top-level flag
+ * keys independently. Legacy claims nested under operatorSkills.refundClaims are still read (merged
+ * underneath the sibling store) so in-flight or persisted old claims keep settling. */
+const REFUND_CLAIM_ROOT = "flags.ak5e.pioneerRefundClaims";
+const LEGACY_REFUND_CLAIM_ROOT = "flags.ak5e.operatorSkills.refundClaims";
+const refundClaimKey = activationId => opaqueKey(`refund:${activationId}`);
+const wholeNumber = (value, fallback = 0) => Number.isFinite(Number(value)) ? Math.trunc(Number(value)) : fallback;
+/** Merged claim map for an Actor scope OR a bare operatorSkills object: sibling store wins, legacy
+ * operatorSkills.refundClaims is kept underneath for backwards compatibility. */
+function claimStoreOf(source) {
+  const merged = {};
+  const legacy = source?.refundClaims ?? source?.getFlag?.("ak5e", "operatorSkills")?.refundClaims ?? source?.flags?.ak5e?.operatorSkills?.refundClaims;
+  if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) Object.assign(merged, legacy);
+  const current = source?.getFlag?.("ak5e", "pioneerRefundClaims") ?? source?.flags?.ak5e?.pioneerRefundClaims;
+  if (current && typeof current === "object" && !Array.isArray(current)) Object.assign(merged, current);
+  return merged;
+}
+const refundClaim = (source, key) => claimStoreOf(source)?.[key] ?? null;
+/** Live (unsettled) claims, in the order Foundry merged them. Accepts an Actor scope or operator object. */
+function liveRefundClaims(source) {
+  return allRefundClaims(source).filter(([, claim]) => claim.settled !== true);
+}
+/** Every non-reversed dotted refund claim in the fresh union, settled markers included. */
+function allRefundClaims(source) {
+  const claims = claimStoreOf(source);
+  const receipts = source?.uuid ? vanguardUses.state(source).undo : [];
+  return Object.entries(claims).filter(([, claim]) => claim && typeof claim === "object" && !Array.isArray(claim)
+    && claim.undone !== true && claim.refunded !== true && !["undone", "refunded"].includes(claim.status)
+    && !receipts.some(receipt => receipt.id === claim.useId && receipt.status === "undone")
+    && Number.isFinite(Number(claim.before)) && Number.isFinite(Number(claim.grant)));
+}
+/** Reconcile refunds sharing the latest activation snapshot. Its before-balance already accounts
+ * for older settled refunds and intervening spends, so those older gains must not be added again.
+ * Settled shares preserve cap losses; any activation after this snapshot remains a debit. */
+function unionRefundTotal(source, maximum) {
+  const all = allRefundClaims(source);
+  if (!all.length) return null;
+  const seen = new Set();
+  const spends = (operatorOf(source).operatorEvents ?? []).filter(event => {
+    const amount = Number(event?.spSpent);
+    if (event?.kind !== "activation" || event.committed !== true || typeof event.id !== "string" || !event.id.trim()
+      || seen.has(event.id) || !Number.isFinite(amount) || !Number.isInteger(amount) || amount <= 0) return false;
+    seen.add(event.id);
+    return true;
+  });
+  const snapshots = all.map(([, claim]) => ({
+    claim,
+    spent: spends.reduce((sum, event) => {
+      const after = Array.isArray(claim.operatorEventIds) ? !claim.operatorEventIds.includes(event.id)
+        : Number(event.createdAt) > Number(claim.at);
+      return sum + (after ? Number(event.spSpent) : 0);
+    }, 0)
+  }));
+  const spent = Math.min(...snapshots.map(snapshot => snapshot.spent));
+  const latest = snapshots.filter(snapshot => snapshot.spent === spent);
+  const anchor = Math.min(...latest.map(({ claim }) => Math.max(0, wholeNumber(claim.before))));
+  const base = Math.min(...all.map(([, claim]) => Math.max(0, wholeNumber(claim.before))));
+  const granted = latest.reduce((sum, { claim }) => sum + Math.max(0, wholeNumber(claim.settled === true ? claim.share : claim.grant, wholeNumber(claim.grant))), 0);
+  const total = Math.max(0, Math.min(maximum, anchor + granted - spent));
+  const expected = new Set(all.flatMap(([, claim]) => [wholeNumber(claim.before),
+    wholeNumber(claim.expected, wholeNumber(claim.before) + wholeNumber(claim.grant))]));
+  return { base, total, expected };
+}
+/** One deterministic total for a set of live claims: the earliest observed balance plus every granted gain,
+ * capped at the shared maximum. Two clients folding the same claims therefore write the same value. */
+function foldRefundClaims(claims, maximum) {
+  const base = Math.min(...claims.map(([, claim]) => Math.max(0, wholeNumber(claim.before))));
+  const granted = claims.reduce((sum, [, claim]) => sum + Math.max(0, wholeNumber(claim.grant)), 0);
+  return { base, total: Math.max(base, Math.min(maximum, base + granted)) };
+}
+/**
+ * Re-read the shared Operator pool from the document instead of the plan-time snapshot. Another client's
+ * confirmed refund may have committed between the plan and this write.
+ */
+async function liveOperatorPool(actor) {
+  const live = await globalThis.fromUuid?.(actor.uuid);
+  const source = live?.documentName === "Actor" ? live : actor;
+  return source?.getFlag?.("ak5e", "operatorSkills") ?? source?.flags?.ak5e?.operatorSkills ?? {};
+}
+/** Re-read the shared pool through the document (VSI freshScopeFor pattern): the target snapshot was
+ * resolved before concurrent dotted claims may have merged, so folding it could write a partial absolute
+ * total over a fuller one and lose a gain. Every client folds the same fresh union instead. */
+async function freshScopeFor(actor) {
+  try {
+    const fresh = await globalThis.fromUuid?.(actor.uuid);
+    if (fresh && typeof fresh.uuid === "string") return fresh;
+  } catch { /* a stale scope still heals on the next read */ }
+  return actor;
+}
+const operatorOf = actor => actor?.getFlag?.("ak5e", "operatorSkills") ?? actor?.flags?.ak5e?.operatorSkills ?? {};
+/**
+ * Like VSI inbox reads, synchronous Pioneer views schedule bounded, idempotent repair without
+ * changing their return type. A stale whole-map pool write can land AFTER settlement's confirm:
+ * its sibling claims remain authoritative, so the next read folds them again using the same receipt.
+ * No new use, claim or gain is created. Only an owner-writable Actor may be repaired here.
+ */
+const refundReads = new WeakSet();
+function healRefundsOnRead(actor) {
+  if (!actor?.isOwner || typeof actor.update !== "function" || refundReads.has(actor) || !allRefundClaims(actor).length) return;
+  refundReads.add(actor);
+  void (async () => {
+    const fresh = await freshScopeFor(actor);
+    if (!fresh?.isOwner || typeof fresh.update !== "function") return;
+    const claims = allRefundClaims(fresh);
+    const operator = operatorOf(fresh), maximum = Number(operator.maximum);
+    if (!claims.length || !Number.isFinite(maximum) || !Number.isInteger(maximum) || maximum <= 0) return;
+    // A genuine later activation can leave exactly the old base balance too. Do not resurrect its
+    // spend: distinguish it from a stale whole-map overwrite by the durable activation-event union.
+    const latest = claims.reduce((last, entry) => wholeNumber(entry[1].at) >= wholeNumber(last[1].at) ? entry : last)[1];
+    if ((operator.operatorEvents ?? []).some(event => event.kind === "activation" && event.committed === true && Number(event.spSpent) > 0 &&
+      (Array.isArray(latest.operatorEventIds) ? !latest.operatorEventIds.includes(event.id) : Number(event.createdAt) > Number(latest.at)))) return;
+    await settleRefundClaims(fresh, maximum, claims[0][0]);
+  })().catch(() => { /* The durable claim retries on the next read, never failing the view. */ })
+    .finally(() => refundReads.delete(actor));
+}
+/** Recipient scans also see source Actors, just as the canonical VSI inbox scan does. */
+function healRefundsOnScan(actor) {
+  healRefundsOnRead(actor);
+  for (const source of globalThis.game?.actors?.values?.() ?? []) if (source !== actor) healRefundsOnRead(source);
+}
+/**
+ * Fold every live refund claim into the pool once, after this use's receipt is persisted. The lift is
+ * limited to the case where the pool still shows a claim's own expected value (or its base), so a later
+ * spend is never resurrected. Claims stay as settled markers (with their allocated share, the amount this
+ * refund actually added) and block a second claim of the same Skill.
+ *
+ * The fold reads a fresh union (not the possibly stale target snapshot) and writes the absolute total
+ * once, then confirms against a second fresh read and retries once (VSI dottedPut pattern): a claim that
+ * landed after the fold, dropped settled markers, or an overwritten absolute write is folded again from
+ * the fresh union. The confirm heals against the union of ALL dotted claims, so a partial fold that a
+ * concurrent fuller fold already superseded is lifted to the union total instead of staying lost.
+ */
+async function settleRefundClaims(target, maximum, key) {
+  const first = await settleRefundOnce(target, maximum, key);
+  if (!first.retry) return first.result;
+  return (await settleRefundOnce(target, maximum, key)).result;
+}
+async function settleRefundOnce(target, maximum, key) {
+  const fresh = await freshScopeFor(target);
+  const writer = fresh && typeof fresh.update === "function" ? fresh : target;
+  const operator = operatorOf(fresh);
+  const claims = liveRefundClaims(fresh);
+  const cap = Math.max(0, wholeNumber(maximum, wholeNumber(operator.maximum)));
+  const current = Math.max(0, wholeNumber(operator.points));
+  const storedShare = Math.max(0, wholeNumber(refundClaim(fresh, key)?.share));
+  if (!claims.length) {
+    // Nothing live: our claim was already folded by a concurrent settle. Heal a lost absolute write:
+    // the pool sits below the union total while still showing a partially applied state.
+    const union = unionRefundTotal(fresh, cap);
+    if (union && current < union.total && (current === union.base || union.expected.has(current))) {
+      await writer.update({ "flags.ak5e.operatorSkills.points": union.total });
+      return { result: { settled: 0, points: union.total, share: storedShare || null }, retry: false };
+    }
+    return { result: { settled: 0, points: current, share: storedShare || null }, retry: false };
+  }
+  const { base, total } = foldRefundClaims(claims, cap);
+  const expected = new Set(claims.map(([, claim]) => wholeNumber(claim.expected, wholeNumber(claim.before) + wholeNumber(claim.grant))));
+  const lift = current < total && (current === base || expected.has(current));
+  // Claims are allocated the capped room in a deterministic order, so every client records the same share
+  // for the same claim and undo can reverse exactly what the fold added.
+  const ordered = claims.slice().sort((a, b) => (wholeNumber(a[1].at) - wholeNumber(b[1].at)) || a[0].localeCompare(b[0]));
+  let room = Math.max(0, total - base);
+  const share = new Map();
+  for (const [claimKey, claim] of ordered) {
+    const granted = Math.min(Math.max(0, wholeNumber(claim.grant)), room);
+    share.set(claimKey, granted);
+    room -= granted;
+  }
+  if (!lift && current < total) return { result: { settled: 0, points: current, share: share.get(key) ?? null, skipped: true }, retry: true };
+  const updates = {};
+  if (lift) updates["flags.ak5e.operatorSkills.points"] = total;
+  for (const [claimKey] of claims) Object.assign(updates, { [`${REFUND_CLAIM_ROOT}.${claimKey}.settled`]: true, [`${REFUND_CLAIM_ROOT}.${claimKey}.share`]: share.get(claimKey) });
+  await writer.update(updates);
+  // Confirm against a fresh union read: a claim that landed after our fold is still live, or our
+  // absolute write may have overwritten a fuller total with a partial one. Retry once, then stop.
+  // Settled markers live in the sibling claim namespace, so a concurrent whole-map operatorSkills
+  // replace cannot drop them; no marker-missing retry is needed for that case anymore.
+  const confirmScope = await freshScopeFor(target);
+  const confirm = operatorOf(confirmScope);
+  const pending = liveRefundClaims(confirmScope);
+  const missing = claims.some(([claimKey]) => refundClaim(confirmScope, claimKey)?.settled !== true);
+  const nowPoints = Math.max(0, wholeNumber(confirm.points));
+  const union = unionRefundTotal(confirmScope, Math.max(0, wholeNumber(maximum, wholeNumber(confirm.maximum))));
+  const lost = union && nowPoints < union.total && (nowPoints === union.base || union.expected.has(nowPoints));
+  if (!pending.length && !missing && !lost) {
+    return { result: { settled: claims.length, points: lift ? total : current, share: share.get(key) ?? null }, retry: false };
+  }
+  return { result: { settled: claims.length, points: lift ? total : current, share: share.get(key) ?? null }, retry: true };
+}
+/**
+ * Skill Recharge offers (level 10+): a proven, source-attributed kill during a committed Skill whose end is
+ * recorded, with no live refund for that activation. Canonical output consumed by controls and the sheet.
+ */
+export function pioneerRechargeOffers(actor) {
+  healRefundsOnRead(actor);
+  const profile = vanguardProfile(actor);
+  if (profile.branchId !== BRANCH || (profile.level ?? 1) < 10) return [];
+  const operator = getFlag(actor, "operatorSkills") ?? {};
+  const state = vanguardUses.state(actor);
+  const ended = new Set((operator.operatorEvents ?? []).filter(event => event.kind === "end" && event.committed === true && event.activationId)
+    .map(event => event.activationId));
+  return Object.values(state.data.pioneerCycle?.kills ?? {}).filter(kill => kill?.activationId && ended.has(kill.activationId) &&
+    !refundClaim(actor, refundClaimKey(kill.activationId)) &&
+    !state.undo.some(receipt => receipt.command === "pioneerCycleRefund" && receipt.status !== "undone" && receipt.activationId === kill.activationId))
+    .map(kill => ({ activationId: kill.activationId, targetUuid: kill.targetUuid ?? null, targetName: kill.targetName ?? null, manual: kill.manual === true }));
+}
+
 const activationEvent = (actor, activationId) => (getFlag(actor, "operatorSkills")?.operatorEvents ?? []).find(event =>
   event.kind === "activation" && event.committed === true && event.activationId === activationId && event.id === `${activationId}:activation`);
 /** Tactical Burst: one Tip per activation plus one per full 10 Skill Points actually spent. */
@@ -316,12 +704,8 @@ export function registerPioneerVanguardExtension() {
     async onOperatorCommit(notification) {
       const { actor, branchId, event } = notification;
       if (branchId !== BRANCH || !actor?.isOwner || event?.committed !== true) return;
-      if (event.kind === "end" && notification.state === "present" && vanguardProfile(actor).level >= 10) {
-        const kill = vanguardUses.state(actor).data.pioneerCycle?.kills?.[opaqueKey(event.activationId)];
-        if (kill) await vanguardUses.command(actor, "pioneerCycleRefund", { activationId: event.activationId, confirmed: true },
-          opaqueKey(`pioneer-cycle-refund:${event.activationId}`));
-        return;
-      }
+      // Skill Recharge is a confirmed owner use: the committed end is recorded as evidence here, never
+      // auto-refunded. The owner confirms the gain from the Pioneer controls (or its chat card).
       if (event.kind !== "activation") return;
       const next = pioneerThresholds(actor), vanguard = getFlag(actor, "vanguard") ?? {};
       const updates = {};
@@ -356,14 +740,14 @@ export function registerPioneerVanguardExtension() {
       const haste = skillHasteState(context.actor), latest = haste.latest;
       const operator = getFlag(context.actor, "operatorSkills") ?? {};
       const burst = latest ? tacticalBurstCount(latest.spent) : 0;
-      const pendingCycles = Object.values(state.data.pioneerCycle?.kills ?? {}).filter(kill =>
-        (operator.operatorEvents ?? []).some(event => event.kind === "end" && event.committed && event.activationId === kill.activationId) &&
-        !state.undo.some(receipt => receipt.command === "pioneerCycleRefund" && receipt.status !== "undone" && receipt.activationId === kill.activationId));
+      const pendingCycles = pioneerRechargeOffers(context.actor);
       const live = pioneerLiveEntries({ pioneerAura: auraState }).length;
       return [{ id: `${BRANCH}:auramancy`, kind: "dialog", label: "Auramancy", open: openPioneerAura,
         hint: `Aura options: ${auras.map(name => `Aura of ${name}`).join(", ")}. Radius ${context.level >= 13 ? 30 : 15} feet. Static Aura modifiers are applied as managed, undoable effects; the rest is listed as manual steps.` },
         { id: `${BRANCH}:apply`, kind: "dialog", label: "Apply Aura effects to creatures", open: openPioneerApply,
           hint: chosen.length ? `Chosen: ${chosen.map(name => `Aura of ${name}`).join(", ")}. Warns about range, allegiance and overlap; never blocks.` : "Choose an Aura first." },
+        { id: `${BRANCH}:emanation`, kind: "dialog", label: "Record Aura emanation (native area indicator)", open: openPioneerEmanation,
+          hint: `A ${context.level >= 13 ? 30 : 15}-foot emanation follows the bearer token; no prop token is created. Choose the scene and token when more than one exists.` },
         { id: `${BRANCH}:live`, kind: "dialog", label: `Review or release active Aura effects (${live})`, open: openPioneerLive,
           hint: "Shows range for each creature and ends effects you pick; the release is undoable." },
         ...(chosen.some(name => ["Punishment", "Pressure"].includes(name)) ? [{ id: `${BRANCH}:aura-damage`, kind: "dialog", label: "Aura damage (Punishment or Pressure)",
@@ -373,9 +757,9 @@ export function registerPioneerVanguardExtension() {
         ...(context.level >= 10 && (operator.operatorEvents ?? []).some(event => event.kind === "end" && event.committed) ? [{
           id: `${BRANCH}:cycle-manual`, kind: "dialog", label: "Cycle of Violence: Skill damage after ending",
           hint: "Confirm a qualifying reduction to 0 HP caused by the ended Skill's damage.", open: openPioneerCycleManual }] : []),
-        ...pendingCycles.map(kill => ({ id: `${BRANCH}:cycle:${opaqueKey(kill.activationId)}`, kind: "use", command: "pioneerCycleRefund",
-          label: "Cycle of Violence: confirm Skill Point refund", hint: "A source-attributed kill was recorded during this Skill; confirm the refund.",
-          prepare: () => ({ activationId: kill.activationId }) })),
+        ...pendingCycles.map(kill => ({ id: `${BRANCH}:recharge:${opaqueKey(kill.activationId)}`, kind: "use", command: "pioneerCycleRefund",
+          label: "Skill Recharge: confirm Skill Point gain", hint: "A source-attributed kill was proven during this Skill and the Skill has ended; confirm the gain (Vanguard level, capped by the Skill Point maximum).",
+          prepare: () => ({ activationId: kill.activationId, targetUuid: kill.targetUuid, targetName: kill.targetName, manualProof: kill.manual, confirmed: true }) })),
         ...(context.level >= 4 ? [{ id: `${BRANCH}:moment`, kind: "dialog", label: "Moment of Power",
           hint: `Skill Haste: ${haste.active || haste.turn ? "available" : "check activation Turn or active Skill"}; one additional Attack with the Attack Action (added to the Vanguard Attack Action automatically). ${latest ? `${burst} Tip of the Spear uses from the latest activation.` : "No recorded activation."}`,
           open: async () => foundry.applications.api.DialogV2.wait({ window: { title: "Moment of Power" }, rejectClose: false,
@@ -427,6 +811,8 @@ const damageAuras = ["Punishment", "Pressure"];
 
 /** Register the owner-confirmed, reversible toggle. */
 export function registerPioneerFeatureHooks() {
+  registerPioneerOfferKind();
+  registerVanguardSpatialKinds();
   const plans = {
     pioneerAuraOffer(actor, _state, data) {
       need(vanguardProfile(actor).branchId === BRANCH, "Auramancy requires the Pioneer branch.");
@@ -465,15 +851,38 @@ export function registerPioneerFeatureHooks() {
           ? { activationId: data.activationId, targetName: data.targetName.trim(), manual: true } : null);
       need(kill && (operator.operatorEvents ?? []).some(event => event.kind === "end" && event.committed && event.activationId === kill.activationId), "A qualifying Skill must have ended.");
       need(!state.undo.some(receipt => receipt.command === "pioneerCycleRefund" && receipt.status !== "undone" && receipt.activationId === kill.activationId), "This Skill has already received its refund.");
-      return { title: "Cycle of Violence: regain Skill Points", warnings: [], apply(_next, receipt) {
-        const before = Math.max(0, Number(operator.points) || 0), maximum = Math.max(0, Number(operator.maximum) || 0);
-        const after = Math.min(maximum, before + profile.level);
+      return { title: "Cycle of Violence: regain Skill Points", warnings: [], async apply(_next, receipt) {
+        // Re-read the pool from the document: the plan-time snapshot is one client's view, and another
+        // client may have confirmed its own refund meanwhile.
+        const live = await liveOperatorPool(actor);
+        const maximum = Math.max(0, wholeNumber(live.maximum));
+        need(maximum > 0, "The shared Skill Point maximum could not be read.");
+        const before = Math.max(0, wholeNumber(live.points));
+        const grant = Math.max(0, wholeNumber(profile.level));
+        const gained = Math.max(0, Math.min(grant, maximum - before));
+        const key = refundClaimKey(kill.activationId);
+        const existingClaim = refundClaim(await freshScopeFor(actor), key) ?? refundClaim(live, key);
+        // A crashed retry reuses this operation ID and may re-find its own claim; another client's claim refuses.
+        need(!existingClaim || existingClaim.useId === receipt.id, "Another client already recorded this Skill's confirmed refund.");
+        // Publish the per-activation claim before any balance write. The dotted key is unique to this
+        // Skill, so a concurrent refund merges instead of overwriting; the pool is raised once, by the
+        // settle step, from the folded claims. Confirm the dotted key against a fresh read and merge it
+        // back once when a concurrent whole-map replace from a stale client dropped it (VSI dottedPut).
+        const claimPath = `${REFUND_CLAIM_ROOT}.${key}`;
+        const claim = { activationId: kill.activationId, useId: receipt.id, grant,
+          before, expected: before + gained, maximum, at: Date.now(), operatorEventIds: (live.operatorEvents ?? []).map(event => event.id) };
+        await actor.update({ [claimPath]: structuredClone(claim) });
+        const seenClaim = refundClaim(await freshScopeFor(actor), key);
+        if (!seenClaim || JSON.stringify(seenClaim) !== JSON.stringify(claim)) {
+          await actor.update({ [claimPath]: structuredClone(claim) });
+        }
         receipt.activationId = kill.activationId;
         receipt.operatorSources = [{ actorUuid: actor.uuid, activationId: kill.activationId }];
-        receipt.resources = [{ path: "flags.ak5e.operatorSkills.points", before, after, max: maximum, label: "Skill Points" }];
-        receipt.summary = `${kill.manual ? `Owner confirms this Skill's damage reduced ${esc(kill.targetName)} to 0 HP. ` : ""}Cycle of Violence restores ${after - before} Skill Points (up to ${profile.level}, capped at the shared maximum).`;
-        receipt.result = { gained: after - before };
-        return { "flags.ak5e.operatorSkills.points": after };
+        receipt.resources = [{ path: "flags.ak5e.operatorSkills.points", before, after: before + gained, max: maximum, label: "Skill Points" }];
+        receipt.summary = `${kill.manual ? `Owner confirms this Skill's damage reduced ${esc(kill.targetName)} to 0 HP. ` : ""}Cycle of Violence restores ${gained} Skill Points (up to ${grant}, capped at the shared maximum).`;
+        receipt.result = { gained };
+        receipt.targets = [{ uuid: actor.uuid, name: "Skill Points", kind: "operatorSkillPointRefund", key, maximum, before, expected: before + gained, grant, ready: true }];
+        return {};
       } };
     },
     pioneerAuraRest(actor, state) {
@@ -656,6 +1065,19 @@ export function registerPioneerFeatureHooks() {
     plans[name].validateTarget = validatePioneerTarget;
     plans[name].validateRevert = validatePioneerRevert;
   }
+  // The pool is raised by the settled target, not by the receipt's own flag update, so undo reverses the
+  // share the fold actually allocated to this refund (zero when the claim was never settled). The share is
+  // read from the claim itself, which another client's settle may have folded, so undo does not depend on
+  // this client having applied its own target.
+  plans.pioneerCycleRefund.undoUpdates = (actor, _state, receipt) => {
+    const settle = (receipt.targets ?? []).find(target => target.kind === "operatorSkillPointRefund");
+    if (!settle?.key) return undefined;
+    const operator = getFlag(actor, "operatorSkills") ?? {};
+    const current = Math.max(0, wholeNumber(operator.points));
+    const applied = Math.max(0, wholeNumber(refundClaim(actor, settle.key)?.share));
+    return { "flags.ak5e.operatorSkills.points": Math.max(0, current - applied), [`${REFUND_CLAIM_ROOT}.-=${settle.key}`]: null,
+      [`${LEGACY_REFUND_CLAIM_ROOT}.-=${settle.key}`]: null };
+  };
   // Foundry merges flag updates, so a key the engine deletes while undoing a use would survive. Write explicit "empty" values instead.
   const SCALAR_DEFAULTS = { enabled: false, baseAvailable: false, retired: [], breakthroughRestKey: null, counterResets: [] };
   const cleanup = (state, receipt) => {
@@ -681,6 +1103,7 @@ export function registerPioneerFeatureHooks() {
     [THRESHOLD_READING]: { label: "Skill Points already counted toward the next 20 at a Long Rest", options: thresholdOptions },
     [PRESSURE_READING]: { label: "Aura of Pressure damage", options: pressureOptions }
   } });
+  registered = { plans, targetKinds };
   registerPioneerRecipientHooks();
   if (!killHandlerInstalled) {
     killHandlerInstalled = true;

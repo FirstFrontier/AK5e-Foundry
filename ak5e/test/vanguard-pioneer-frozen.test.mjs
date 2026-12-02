@@ -289,8 +289,11 @@ test("Cycle of Violence adds the three level-10 auras and refunds Vanguard-level
     "unattributed kills and kills caused by another Actor do not qualify for Cycle of Violence");
   await emitAk5eEvent("kill", { actorUuid: target.uuid, sourceActorUuid: actor.uuid, hpAfter: 0, eventId: "cycle-kill-pioneer-source" });
   await executeOperatorCommand(actor, { id: "cycle-kill-end", command: "end" }, player);
+  assert.equal(actor.getFlag("ak5e", "operatorSkills").points, 20,
+    "Skill end alone grants no SP (AC8: confirmed Recharge only)");
+  await vanguardUses.command(actor, "pioneerCycleRefund", { activationId: "cycle-kill-activate", confirmed: true }, "cycle-kill-recharge");
   assert.equal(actor.getFlag("ak5e", "operatorSkills").points, 30,
-    "the level-10 Vanguard regains 10 SP when a Creature reaches 0 HP during the Skill");
+    "the level-10 Vanguard regains 10 SP via confirmed Recharge when a Creature reaches 0 HP during the Skill");
 });
 
 test("Breakthrough is a separate level-17 Elite slot across the five allowed classes and exchanges on Long Rest", async () => {

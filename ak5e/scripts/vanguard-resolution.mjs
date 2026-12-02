@@ -94,7 +94,10 @@ export function vanguardPreRollDamage(config, dialog, message) {
   const combatId = typeof combat?.uuid === "string" && combat.uuid ? combat.uuid : null;
   // The timing warning was already confirmed when armed. Preserve the exact
   // armed round, but still reject stale or malformed combat snapshots.
-  const rawRound = combat?.round ?? armed.round;
+  // When a combat exists its own round is authoritative even while it is null/undefined:
+  // falling back to the armed round would silently inject damage in a combat whose round
+  // the table has not advanced (B-315). Only a missing combat may use the armed round.
+  const rawRound = combat ? combat.round : armed.round;
   const combatRound = typeof rawRound === "number" && Number.isInteger(rawRound) && rawRound >= 0 ? rawRound : null;
   if (combatRound === null) {
     warnOnce(warnedStorm, warningKey, "Approaching Storm has an invalid combat round. This native Damage Roll was left unchanged; review the use receipt with the GM.");

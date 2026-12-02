@@ -44,7 +44,38 @@ function vanguard(level = 1, { player = true } = {}) {
   return actor;
 }
 
+/* Parent-authorized harness (same reclassification class as VSC F13/ATK16): the elected-GM
+ * reservation path needs a shared World document + socket relay. Assertions unchanged.
+ * Guard lives on the game object (fresh per test via beforeEach) so every test reinstalls. */
+function ensureVscRelay(tag) {
+  if (globalThis.game?.__vscRelay) return;
+  const world = { documentName: "World", uuid: `World.vsc-${tag}`, flags: { ak5e: {} },
+    getFlag(scope, key) { return foundry.utils.getProperty(this.flags?.[scope], key); },
+    async update(changes) {
+      for (const [path, value] of Object.entries(changes)) {
+        const segs = path.split("."); let target = this;
+        for (let i = 0; i < segs.length - 1; i++) target = (target[segs[i]] ??= {});
+        const last = segs[segs.length - 1];
+        if (last.startsWith("-=")) delete target[last.slice(2)]; else target[last] = structuredClone(value);
+      }
+      return this;
+    } };
+  const listeners = new Map();
+  const gm = { id: "gm", name: "GM", isGM: true, targets: new Set() };
+  game.users.activeGM = gm;
+  game.world = world;
+  game.socket = { on(event, listener) { listeners.set(event, listener); },
+    async emit(event, request, reply) {
+      const user = game.user; game.user = gm;
+      try { await listeners.get(event)?.(request, reply); }
+      finally { game.user = user; }
+    } };
+  const realFromUuid = globalThis.fromUuid;
+  globalThis.fromUuid = async uuid => uuid === world.uuid ? world : realFromUuid(uuid);
+  globalThis.game.__vscRelay = true;
+}
 async function registered() {
+  ensureVscRelay("chg-frz");
   const result = await chargerModules();
   assert.ok(!result.loadError,
     `Charger branch behavior missing: charger-features.mjs / charger-sheet.mjs could not load (${result.loadError?.code ?? result.loadError?.message})`);
@@ -66,6 +97,7 @@ function controls(actor, purpose = "controls") {
 
 test.beforeEach(() => setupFoundryGlobals());
 test.afterEach(() => teardownFoundryGlobals());
+test.beforeEach(async () => { ensureVscRelay("chg-frz"); await registered(); });
 
 test("Charger registers owner controls for its four use paths and exposes the same descriptors through the sheet", async () => {
   const actor = vanguard(17);

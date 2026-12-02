@@ -844,7 +844,15 @@ export async function previewVanguardProgression(actor, suppliedChoices = {}) {
       const keys = ["weapon1", "weapon2", "armour"];
       const offset = keys.slice(0, keys.indexOf(exchange.slot)).filter(key => EQUIPMENT.some(entry => entry.id === choices.startingEquipment[key])).length;
       const equipmentIndices = createItems.flatMap((item, index) => item.flags?.ak5e?.vanguardProgressionGrant?.kind === "startingEquipment" ? [index] : []);
-      if (EQUIPMENT.some(entry => entry.id === choices.startingEquipment[exchange.slot])) createItems[equipmentIndices[offset]] = equipmentData(replacement);
+      if (EQUIPMENT.some(entry => entry.id === choices.startingEquipment[exchange.slot])) {
+        const granted = equipmentData(replacement);
+        // C02: the branch itself grants the replacement's proficiency (e.g. Charger Heavy
+        // Melee). A newly created exchange item is not an existing Actor item yet, so the
+        // category loop above cannot reach it; mark it here instead of leaving it unusable
+        // until a second progression run.
+        if (granted.type === "weapon" && normalizedCategories.includes(replacement.tableData?.category)) granted.system.proficient = 1;
+        createItems[equipmentIndices[offset]] = granted;
+      }
     }
     for (const item of structuredClone(contribution.createItems ?? [])) {
       const source = item.flags?.ak5e?.vanguardProgressionGrant?.sourceId ?? item.flags?.ak5e?.chapterThreeId ?? item.flags?.ak5e?.chapterFourId;
