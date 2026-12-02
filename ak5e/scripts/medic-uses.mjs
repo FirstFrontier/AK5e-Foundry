@@ -31,8 +31,43 @@ import {
 } from "./medic-features.mjs";
 import { need, opaqueKey } from "./operation-kernel.mjs";
 import { spendReaction, getReactions } from "./trigger-events.mjs";
+import {
+  onTheScene as quoteOnTheScene,
+  urgentCareCentre as quoteUrgentCareCentre,
+  stopTheFlow as quoteStopTheFlow,
+  touchOfLifeAndDeath as quoteTouchOfLifeAndDeath,
+  mobileHospital as quoteMobileHospital,
+  URGENT_CARE_ROUNDING_READING
+} from "./triage-rules.mjs";
 
 const isConstruct = actor => String(actor?.system?.details?.type?.value ?? "").toLowerCase() === "construct";
+
+const TRIAGE_WARNING_TEXT = Object.freeze({
+  tooManyTargets: "On the Scene can choose at most your Proficiency Bonus in other Creatures.",
+  movementUnknown: "Confirm the On the Scene movement, which does not provoke Opportunity Attacks.",
+  movementRangeUnknown: "Confirm each chosen Creature was moved within 5 feet of during this movement.",
+  notMovedWithinReach: "A chosen Creature was not moved within 5 feet of during this movement.",
+  duplicateTargets: "Each Creature can be chosen only once per On the Scene use.",
+  targetMustBeOther: "On the Scene chooses other Creatures, not the Medic.",
+  lifeSupportShort: "The required Life Support is not available; an overridden spend clamps at 0.",
+  requiresLevelledArt: "Urgent Care Centre requires a levelled Art.",
+  requiresSelfHeal: "Urgent Care Centre requires rolled healing to the Medic themselves.",
+  recipientMustBeOther: "Urgent Care Centre affects other Creatures, not the Medic.",
+  rangeUnknown: "The recipient's distance is unknown; confirm the feature's range.",
+  recipientOutOfRange: "The recipient is beyond this feature's quoted range.",
+  roundingUnknown: "Ch.3 gives no rounding rule for an odd Urgent Care Centre half; choose round down or up for this use.",
+  includesHostiles: "The selection includes hostiles; Urgent Care Centre says all other Creatures and does not exclude them.",
+  targetNotDying: "Stop the Flow requires a Dying Creature at 0 Hit Points.",
+  repeatWhileDying: "This Creature cannot receive Stop the Flow again until it is no longer Dying.",
+  touchRangeUnknown: "Confirm that Stop the Flow's target is within touch range.",
+  outOfTouchRange: "Stop the Flow requires touch range.",
+  conditionBoundaryExactlyOneHour: "A Condition lasting exactly 1 hour ends, rather than pauses.",
+  noUses: "No Mobile Hospital use remains until a Long Rest; an overridden use clamps at 0."
+});
+
+function addTriageWarnings(warnings, codes) {
+  for (const code of codes) warn(warnings, code, TRIAGE_WARNING_TEXT[code] ?? `Triage warning: ${code}.`);
+}
 
 export const medicUses = createPlayUses({
   ns: "medicUses",
@@ -502,14 +537,37 @@ export const MEDIC_PLANS = {
       : (data.targetUuid ? [data.targetUuid] : (data.target ? [data.target] : []));
     need(targets.length <= pb, `On the Scene can target at most ${pb} creatures (Proficiency Bonus).`);
 
-    const lsCost = withTouchOfLifeAndDeath ? 20 : 10;
     const available = resourceValue(actor, { pool: "lifeSupport" });
-    if (available < lsCost) {
-      warn(warnings, "lifeSupport", `${lsCost} Life Support needed and ${available} remain; Life Support clamps at 0.`);
-    }
-
+    need(Number.isFinite(available), "Life Support must be a finite number.");
     const spellMod = Number(actor.system?.abilities?.[medicSpellcastingAbility(actor)]?.mod ?? 0);
-    const dieFormula = level >= 7 ? `2d6 + ${spellMod}` : `1d6 + ${spellMod}`;
+    need(Number.isFinite(spellMod) && Number.isInteger(spellMod), "The Medic spellcasting modifier must be a whole number.");
+
+    const isHarm = data.mode === "harm" || data.harm === true;
+    const quote = quoteOnTheScene({
+      medicLevel: level,
+      proficiencyBonus: pb,
+      targetCount: targets.length,
+      spellMod,
+      mode: isHarm ? "harm" : "heal",
+      lifeSupport: available,
+      movementKnown: data.movementKnown !== false,
+      movedWithinReach: targets.length === 0 ? 0 : (data.movedWithinReach ?? null),
+      duplicateTargets: new Set(targets).size !== targets.length,
+      includesSelf: targets.includes(actor.uuid)
+    });
+    addTriageWarnings(warnings, quote.warnings.filter(code => code !== "lifeSupportShort"));
+    if (available < 10) {
+      warn(warnings, "lifeSupport", `${withTouchOfLifeAndDeath ? 20 : 10} Life Support needed and ${available} remain; Life Support clamps at 0.`);
+    }
+    const lsCost = quote.cost + (withTouchOfLifeAndDeath
+      ? quoteTouchOfLifeAndDeath({
+          appliedViaOnTheScene: true,
+          mode: isHarm ? "harm" : "heal",
+          conditionDurationHours: isHarm ? 0 : (data.conditionDurationHours ?? null),
+          lifeSupport: available
+        }).cost
+      : 0);
+    const dieFormula = quote.formula;
 
     return {
       warnings,
@@ -518,7 +576,7 @@ export const MEDIC_PLANS = {
       validateTarget(source, receipt, entry, targetDoc) {
         return Boolean(targetDoc && (entry.kind === "heal" || entry.kind === "damage" || entry.kind === "effect"));
       },
-      async apply(next, receipt) {
+      async apply(_next, receipt) {
         const updates = spendResource(actor, receipt, { pool: "lifeSupport", amount: lsCost, label: "Life Support" });
         receipt.formula = dieFormula;
         receipt.attackType = "msak";
@@ -561,16 +619,46 @@ export const MEDIC_PLANS = {
       need(Number.isInteger(artLvl) && artLvl >= 1, "Urgent Care Centre requires a levelled Art (level 1 or higher).");
     }
 
-    const rolled = Number(data.rolledHealing ?? 10);
-    const auraHeal = Math.floor(rolled / 2);
+    // No invented roll: a missing or non-numeric rolled Healing is the pure quote's error.
+    const rolled = data.rolledHealing;
+    const selectedRounding = data.readings?.[URGENT_CARE_ROUNDING_READING] ?? data.rounding;
+    // A bare plan probe (roll only) stays a dispatch preview, and an explicit target list is already
+    // the table's chosen recipient set; both keep the historical 0-ft preview. Once the caller
+    // declares a use (eligibility, Art level or hostiles) without naming recipients, an omitted
+    // distance is unknown rather than 0 ft in range, so rangeUnknown is surfaced.
+    const namesRecipients = data.targetUuid !== undefined || data.targetUuids !== undefined;
+    const declaresUse = data.isLevelledArt !== undefined || data.isSelfHeal !== undefined
+      || data.artLevel !== undefined || data.includesHostiles !== undefined;
+    const recipientDistanceFeet = data.recipientDistanceFeet !== undefined
+      ? data.recipientDistanceFeet
+      : namesRecipients || !declaresUse ? 0 : null;
+    const quote = quoteUrgentCareCentre({
+      rolledHealing: rolled,
+      isLevelledArt: data.isLevelledArt ?? true,
+      isSelfHeal: data.isSelfHeal ?? true,
+      recipientDistanceFeet,
+      rounding: selectedRounding ?? null
+    });
+    // An odd half with no explicit rounding warns and offers the down/up reading; the amount stays
+    // unresolved until the engine resolves that reading (a GM ruling or the per-use choice).
+    const reading = quote.roundingReading && selectedRounding == null ? quote.roundingReading : undefined;
+    const auraHealFor = rounding => quote.amount ?? (rounding === "up"
+      ? Math.ceil(quote.rolledHealing / 2)
+      : rounding === "down" ? Math.floor(quote.rolledHealing / 2) : null);
+    // Hostile inclusion is advisory in the pure quote; only an explicitly hostile selection is a
+    // runtime override, so an ordinary allied heal does not require an irrelevant confirmation.
+    addTriageWarnings(warnings, quote.warnings.filter(code => code !== "affectsHostiles"));
+    if (data.includesHostiles === true) warn(warnings, "includesHostiles", TRIAGE_WARNING_TEXT.includesHostiles);
 
     return {
       warnings,
+      reading,
       title: "Urgent Care Centre",
       validateTarget(source, receipt, entry, targetDoc) {
         return Boolean(targetDoc && entry.kind === "heal" && (entry.amount === receipt.result?.auraHeal || entry.amount <= (receipt.result?.auraHeal ?? Infinity)));
       },
-      async apply(next, receipt) {
+      async apply(next, receipt, readingValue) {
+        const auraHeal = auraHealFor(readingValue);
         const targetDocs = resolveTargets(data);
         if (targetDocs.length) {
           receipt.targets = targetDocs.map(t => ({
@@ -596,61 +684,74 @@ export const MEDIC_PLANS = {
     levelWarning(warnings, actor, 7, "Stop the Flow");
 
     const target = resolveTarget(data);
-    if (!target) {
-      warn(warnings, "target", "No target specified for Stop the Flow.");
-    } else {
-      const currentHp = Number(target.system?.attributes?.hp?.value ?? 0);
-      if (currentHp > 0) {
-        warn(warnings, "targetDying", `${target.name} has ${currentHp} HP and is not Dying (0 HP).`);
-      }
-      if (flag(target, "dying")?.stopTheFlowReceived && currentHp === 0) {
-        warn(warnings, "repeatStopTheFlow", `${target.name} has already received Stop the Flow while Dying.`);
-      }
-    }
+    if (!target) warn(warnings, "target", "No target specified for Stop the Flow.");
 
     const available = resourceValue(actor, { pool: "lifeSupport" });
-    if (available < 20) {
-      warn(warnings, "lifeSupport", `20 Life Support needed and ${available} remain; Life Support clamps at 0.`);
+    const currentHp = Number(target?.system?.attributes?.hp?.value ?? 0);
+    const currentMettle = Number(flag(target, "dying")?.mettle ?? 0);
+    const quote = quoteStopTheFlow({
+      targetHp: currentHp,
+      currentMettle,
+      alreadyReceived: flag(target, "dying")?.stopTheFlowReceived === true,
+      lifeSupport: available,
+      touchDistanceFeet: data.touchDistanceFeet ?? 0
+    });
+    for (const code of quote.warnings) {
+      if (code === "targetNotDying") warn(warnings, "targetDying", `${target?.name ?? "Target"} is not Dying (0 HP).`);
+      else if (code === "repeatWhileDying") warn(warnings, "repeatStopTheFlow", `${target?.name ?? "Target"} has already received Stop the Flow while Dying.`);
+      else if (code === "lifeSupportShort") warn(warnings, "lifeSupport", `${quote.cost} Life Support needed and ${available} remain; Life Support clamps at 0.`);
+      else warn(warnings, code, TRIAGE_WARNING_TEXT[code]);
     }
 
     return {
       warnings,
       title: "Stop the Flow",
       validateTarget(source, receipt, entry, targetDoc) {
-        return Boolean(targetDoc && entry.kind === "grantMettle" && entry.amount === 6);
+        return Boolean(targetDoc && entry.kind === "grantMettle" && entry.amount === receipt.result?.mettleGranted);
       },
       async apply(next, receipt) {
-        const updates = spendResource(actor, receipt, { pool: "lifeSupport", amount: 20, label: "Life Support" });
+        const updates = spendResource(actor, receipt, { pool: "lifeSupport", amount: quote.cost, label: "Life Support" });
         if (target) {
           receipt.targets = [
             {
               kind: "grantMettle",
               uuid: target.uuid,
               name: target.name,
-              amount: 6,
+              amount: quote.mettleGranted,
               ready: true
             }
           ];
         }
-        receipt.summary = `${actor.name} expends 20 Life Support. ${target?.name ?? "Target"} immediately gains 6 Mettle (hard cap 8).`;
-        receipt.result = { targetUuid: target?.uuid ?? null, mettleGranted: 6 };
+        receipt.summary = `${actor.name} expends ${quote.cost} Life Support. ${target?.name ?? "Target"} gains ${quote.mettleGranted} Mettle (hard cap ${quote.mettleHardCap}).`;
+        receipt.result = { targetUuid: target?.uuid ?? null, mettleGranted: quote.mettleGranted, mettleAfter: quote.mettleAfter };
         return updates;
       }
     };
   },
 
-  touchOfLifeAndDeath(actor, _state, _data) {
+  touchOfLifeAndDeath(actor, _state, data) {
     need(medicEnabled(actor), "Touch of Life and Death is a Medic feature.");
     const warnings = [];
     branchWarning(warnings, actor, "triage", "Touch of Life and Death");
     levelWarning(warnings, actor, 11, "Touch of Life and Death");
 
+    const quote = quoteTouchOfLifeAndDeath({
+      appliedViaOnTheScene: data.appliedViaOnTheScene ?? true,
+      mode: data.mode ?? "heal",
+      conditionDurationHours: data.conditionDurationHours ?? null,
+      lifeSupport: resourceValue(actor, { pool: "lifeSupport" })
+    });
+    addTriageWarnings(warnings, quote.warnings.filter(code => code !== "lifeSupportShort"));
+    if (quote.shortfall > 0) warn(warnings, "lifeSupport", `${quote.cost} Life Support needed and ${quote.shortfall} short; Life Support clamps at 0.`);
+
     return {
       warnings,
       title: "Touch of Life and Death",
-      async apply(next, receipt) {
-        receipt.summary = `${actor.name} activates Touch of Life and Death rider for On the Scene: healed allies end one condition <=1 hr; harmed enemies become Poisoned until start of Medic's next turn.`;
-        receipt.result = { riderActive: true };
+      async apply(_next, receipt) {
+        // On the Scene charges the 10 LS rider in its single combined spend; this separate flag
+        // command only records the chosen effect and must not create a second Life Support debit.
+        receipt.summary = `${actor.name} marks the Touch of Life and Death rider for On the Scene: healed allies end one condition <=1 hr (longer conditions pause for 1 hr); harmed enemies become Poisoned until start of Medic's next turn.`;
+        receipt.result = { riderActive: true, effect: quote.effect };
         return {};
       }
     };
@@ -663,12 +764,14 @@ export const MEDIC_PLANS = {
     levelWarning(warnings, actor, 15, "Mobile Hospital");
 
     const available = resourceValue(actor, { pool: "mobileHospital" });
-    if (available < 1) {
-      warn(warnings, "mobileHospital", "1 use of Mobile Hospital needed and 0 remain; Mobile Hospital clamps at 0.");
-    }
 
     const spellMod = Number(actor.system?.abilities?.[medicSpellcastingAbility(actor)]?.mod ?? 0);
-    const healFormula = `3d6 + ${spellMod}`;
+    const quote = quoteMobileHospital({ usesRemaining: available, spellMod });
+    const healFormula = quote.formula;
+    addTriageWarnings(warnings, quote.warnings.filter(code => code !== "noUses"));
+    if (quote.warnings.includes("noUses")) {
+      warn(warnings, "mobileHospital", "1 use of Mobile Hospital needed and 0 remain; Mobile Hospital clamps at 0.");
+    }
 
     return {
       warnings,
@@ -678,7 +781,7 @@ export const MEDIC_PLANS = {
         return Boolean(targetDoc && entry.kind === "heal");
       },
       async apply(next, receipt) {
-        const updates = spendResource(actor, receipt, { pool: "mobileHospital", amount: 1, label: "Mobile Hospital" });
+        const updates = spendResource(actor, receipt, { pool: "mobileHospital", amount: quote.costUses, label: "Mobile Hospital" });
         receipt.formula = healFormula;
         const targetDocs = resolveTargets(data);
         if (targetDocs.length) {
@@ -691,8 +794,8 @@ export const MEDIC_PLANS = {
             ready: data.amount !== undefined
           }));
         }
-        receipt.summary = `${actor.name} establishes a 30-foot Mobile Hospital aura for 1 minute. Creatures entering space heal ${healFormula} HP (max once/round per creature).`;
-        receipt.result = { auraRadius: 30, duration: "1 minute", healFormula };
+        receipt.summary = `${actor.name} establishes a ${quote.radiusFeet}-foot Mobile Hospital aura for ${quote.duration}. Creatures entering space heal ${healFormula} HP (once until the Medic's next turn per creature).`;
+        receipt.result = { auraRadius: quote.radiusFeet, duration: quote.duration, healFormula };
         return updates;
       }
     };
@@ -708,7 +811,7 @@ MEDIC_PLANS.resuscitation.validateTarget = (source, receipt, entry, targetDoc) =
   Boolean(targetDoc && entry.kind === "heal" && entry.amount === receipt.result?.healAmount);
 
 MEDIC_PLANS.stopTheFlow.validateTarget = (source, receipt, entry, targetDoc) =>
-  Boolean(targetDoc && entry.kind === "grantMettle" && entry.amount === 6);
+  Boolean(targetDoc && entry.kind === "grantMettle" && entry.amount === receipt.result?.mettleGranted);
 
 MEDIC_PLANS.intravenousLine.validateTarget = (source, receipt, entry, targetDoc) =>
   Boolean(targetDoc && (entry.kind === "damage" || entry.kind === "effect"));
@@ -736,6 +839,15 @@ for (const name of ["preserver", "urgencyOfTreatment", "chosenOfAsclepius", "foc
 
 medicUses.register({
   plans: MEDIC_PLANS,
+  readings: {
+    [URGENT_CARE_ROUNDING_READING]: {
+      label: "Urgent Care Centre: rounding an odd half",
+      options: [
+        { value: "down", label: "Round down: heal the lower half of the odd roll." },
+        { value: "up", label: "Round up: heal the higher half of the odd roll." }
+      ]
+    }
+  },
   targetKinds: {
     grantMettle: {
       async apply(source, useId, entry, target) {
