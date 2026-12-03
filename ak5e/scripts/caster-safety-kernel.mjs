@@ -117,6 +117,258 @@ function jsonValue(value, where) {
   return data;
 }
 
+/* ---------------------------------------------------------------- durable event ownership */
+
+/**
+ * D-EVENT: one durable owner for every underlying event, acquired before reserve and before any
+ * engine receipt, resource, target, Item, card or RNG effect.
+ *
+ * Authority (R1): a client-chosen embedded Item `_id` created on the owned Actor with
+ * `keepId: true`. Foundry refuses a second create of the same `_id`, so the create is the
+ * create-if-absent operation. The document stores the full canonical tuple and the exact choice
+ * binding; a duplicate acknowledgement is resolved by reading the stored document and comparing
+ * the tuple and binding, never by trusting the caller. A digest collision therefore becomes a
+ * visible conflict: two different tuples can share an id, but they can never share an owner.
+ *
+ * The gate is opt-in. Legacy reserve/publish/read/heal calls keep their signatures and behaviour;
+ * callers that need event fencing call `acquireCasterEvent` first and proceed only on `owned`.
+ */
+export const EVENT_OWNED = "owned";
+export const EVENT_DUPLICATE = "duplicate";
+export const EVENT_CONFLICT = "conflict";
+
+const EVENT_FLAG = "casterEvent";
+const EVENT_ITEM_TYPE = "Item";
+const EVENT_ITEM_NAME = "AK5e Event Ownership";
+const EVENT_ITEM_IMG = "icons/svg/aura.svg";
+const EVENT_PHASES = new Set(["acquired", "reserved", "effect-uncertain", "settled", "undone"]);
+const EVENT_PHASE_RANK = Object.freeze({ acquired: 0, reserved: 1, "effect-uncertain": 2, settled: 3, undone: 4 });
+const EVENT_UNSAFE = new Set(["__proto__", "constructor", "prototype"]);
+
+const eventIdOf = tuple => opaqueKey(JSON.stringify(tuple));
+
+function canonicalBindingValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalBindingValue);
+  if (value === null || typeof value !== "object") return value;
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    need(!EVENT_UNSAFE.has(key), "A choice binding contains an unsafe key.");
+    out[key] = canonicalBindingValue(value[key]);
+  }
+  return out;
+}
+
+function validateChoiceBinding(text) {
+  need(typeof text === "string" && text.length > 0 && text.length <= 1_000_000,
+    "A choice binding must be a nonempty canonical JSON string.");
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { parsed = undefined; }
+  need(isObject(parsed), "A choice binding must be a JSON object.");
+  need(JSON.stringify(canonicalBindingValue(parsed)) === text, "A choice binding must be canonical JSON.");
+  return text;
+}
+
+function eventStableId(value, label) {
+  need(typeof value === "string" && ID.test(value) && !EVENT_UNSAFE.has(value),
+    `${label} must be a stable identifier.`);
+  return value;
+}
+
+function eventTargetIdentity(value) {
+  if (value === null) return null;
+  need(typeof value === "string" && ID.test(value) && !EVENT_UNSAFE.has(value),
+    "A target identity must be null or one stable identifier.");
+  return value;
+}
+
+function eventRecordOf(doc) {
+  const record = doc?.getFlag?.("ak5e", EVENT_FLAG) ?? doc?.flags?.ak5e?.[EVENT_FLAG];
+  return isObject(record) ? record : null;
+}
+
+/** Every embedded ownership document visible to this client, deduplicated by document id. */
+function eventDocs(actor) {
+  const out = [], seen = new Set();
+  const collections = [actor?.items, globalThis.game?.actors?.get?.(actor?.id)?.items];
+  for (const collection of collections) {
+    for (const doc of collection?.values?.() ?? []) {
+      const docId = doc?.id ?? doc?._id;
+      if (seen.has(docId)) continue;
+      const record = eventRecordOf(doc);
+      if (!record) continue;
+      seen.add(docId);
+      out.push({ doc, record });
+    }
+  }
+  return out;
+}
+
+function embeddedEvent(actor, id) {
+  const collections = [actor?.items, globalThis.game?.actors?.get?.(actor?.id)?.items];
+  for (const collection of collections) {
+    const doc = collection?.get?.(id);
+    if (doc) return doc;
+  }
+  for (const { doc } of eventDocs(actor)) if ((doc.id ?? doc._id) === id) return doc;
+  try {
+    return globalThis.fromUuidSync?.(`${actor?.uuid}.${EVENT_ITEM_TYPE}.${id}`) ?? null;
+  } catch { return null; }
+}
+
+function validEventRecord(record) {
+  return isObject(record)
+    && Array.isArray(record.eventKey) && record.eventKey.length === 4 && record.eventKey.every(part => typeof part === "string")
+    && typeof record.worldId === "string" && typeof record.eventId === "string" && typeof record.command === "string"
+    && typeof record.targetKey === "string" && (record.targetIdentity === null || typeof record.targetIdentity === "string")
+    && typeof record.actorUuid === "string" && typeof record.claimId === "string"
+    && typeof record.choiceBinding === "string" && typeof record.phase === "string" && EVENT_PHASES.has(record.phase)
+    && record.eventKey[0] === record.worldId && record.eventKey[1] === record.eventId
+    && record.eventKey[2] === record.command && record.eventKey[3] === record.targetKey
+    && record.targetKey === JSON.stringify([record.actorUuid, record.targetIdentity]);
+}
+
+function resolveEventOwner(actor, doc, expected) {
+  const record = eventRecordOf(doc);
+  if (!validEventRecord(record)) {
+    return { status: PENDING_COORDINATION, eventKey: expected.eventKey, ownerClaimId: null, phase: null,
+      reason: "Stored ownership evidence is unreadable or malformed." };
+  }
+  if (record.actorUuid !== actor.uuid) {
+    return { status: PENDING_COORDINATION, eventKey: expected.eventKey, ownerClaimId: null, phase: null,
+      reason: "Stored ownership evidence belongs to another Actor." };
+  }
+  const sameTuple = record.eventKey.every((part, index) => part === expected.eventKey[index]);
+  if (!sameTuple) {
+    return { status: EVENT_CONFLICT, eventKey: expected.eventKey, ownerClaimId: record.claimId, phase: null,
+      reason: "The deterministic event id is already held by a different event tuple." };
+  }
+  if (record.choiceBinding !== expected.choiceBinding) {
+    return { status: EVENT_CONFLICT, eventKey: expected.eventKey, ownerClaimId: record.claimId, phase: record.phase,
+      reason: "The event is already owned with a different choice binding." };
+  }
+  if (record.claimId !== expected.claimId) {
+    return { status: EVENT_DUPLICATE, eventKey: expected.eventKey, ownerClaimId: record.claimId, phase: record.phase,
+      reason: "Another claim already owns this event." };
+  }
+  return { status: EVENT_OWNED, eventKey: expected.eventKey, ownerClaimId: record.claimId, phase: record.phase, reason: null };
+}
+
+/** Advance the stored phase, never backwards. A failed phase write never changes ownership. */
+async function advanceLinkedEvent(actor, claim, phase) {
+  const rank = EVENT_PHASE_RANK[phase];
+  if (rank === undefined || !claim || typeof claim.id !== "string") return;
+  for (const { doc, record } of eventDocs(actor)) {
+    if (!record || record.claimId !== claim.id || record.worldId !== claim.worldId
+      || record.eventId !== claim.eventId || record.command !== claim.command) continue;
+    if ((EVENT_PHASE_RANK[record.phase] ?? -1) >= rank || typeof doc.update !== "function") continue;
+    try { await doc.update({ [`flags.ak5e.${EVENT_FLAG}.phase`]: phase }); } catch { /* evidence may lag; ownership survives */ }
+  }
+}
+
+async function advanceClaimEventPhase(actor, claim) {
+  if (!claim) return;
+  if (claim.status === SETTLED) return advanceLinkedEvent(actor, claim, "settled");
+  if (claim.status === UNDONE) return advanceLinkedEvent(actor, claim, "undone");
+  if (claim.status === CONFLICT) return advanceLinkedEvent(actor, claim, "effect-uncertain");
+  if (claim.status === RESERVED || claim.status === PREPARED) return advanceLinkedEvent(actor, claim, "reserved");
+}
+
+/** Ownership documents that bind the same world/event/command as this claim. */
+function eventOwnersFor(actor, claim) {
+  const owners = [];
+  for (const { doc, record } of eventDocs(actor)) {
+    if (!record || !validEventRecord(record)) continue;
+    if (record.worldId !== claim.worldId || record.eventId !== claim.eventId || record.command !== claim.command) continue;
+    if (record.actorUuid !== actor.uuid) continue;
+    if (record.targetIdentity !== null && !(claim.targets ?? []).some(entry => entry?.uuid === record.targetIdentity)) continue;
+    owners.push({ doc, record });
+  }
+  return owners;
+}
+
+function foreignEventOwner(actor, claim) {
+  return eventOwnersFor(actor, claim).find(({ record }) => record.claimId !== claim.id) ?? null;
+}
+
+function ownEventOwner(actor, claim) {
+  return eventOwnersFor(actor, claim).find(({ record }) => record.claimId === claim.id) ?? null;
+}
+
+/**
+ * Acquire durable ownership of one underlying event. Status is `owned` only after the durable
+ * record exists or an exact owner replay is proven by reading it back. Validation errors throw;
+ * unavailable or ambiguous authority returns `pending-coordination` and never `owned`.
+ */
+export async function acquireCasterEvent(actor, input = {}) {
+  need(isObject(input), "An event gate request is required.");
+  const allowed = new Set(["claimId", "command", "eventId", "targetIdentity", "choiceBinding"]);
+  for (const key of Object.keys(input)) need(allowed.has(key) && !EVENT_UNSAFE.has(key), `Unknown event gate field ${key}.`);
+  need(actor && typeof actor === "object" && typeof actor.uuid === "string" && actor.uuid.length > 0,
+    "Choose a live Actor to own the event.");
+  need(!actor.pack, "A compendium Actor cannot own an event.");
+  need(actor.documentName === undefined || actor.documentName === "Actor", "Choose a live Actor to own the event.");
+  let worldId = "";
+  try { worldId = typeof game?.world?.id === "string" ? game.world.id : ""; } catch { worldId = ""; }
+  need(worldId.length > 0, "The world id is unavailable; the event cannot be owned.");
+
+  need(Object.hasOwn(input, "targetIdentity"), "A target identity is required (use null for an actor-wide event).");
+  const claimId = eventStableId(input.claimId, "An event owner claim id");
+  const command = eventStableId(input.command, "An event command");
+  const eventId = eventStableId(input.eventId, "An event id");
+  const targetIdentity = eventTargetIdentity(input.targetIdentity);
+  const choiceBinding = validateChoiceBinding(input.choiceBinding);
+  const targetKey = JSON.stringify([actor.uuid, targetIdentity]);
+  const eventKey = [worldId, eventId, command, targetKey];
+  const expected = { eventKey, claimId, choiceBinding };
+  const id = eventIdOf(eventKey);
+
+  // A claim id is bound to the first event it owns. Reusing it for another event is a conflict,
+  // not a second ownership, even though the new tuple hashes to a different id.
+  for (const { record } of eventDocs(actor)) {
+    if (!record || !validEventRecord(record) || record.claimId !== claimId || record.actorUuid !== actor.uuid) continue;
+    if (!record.eventKey.every((part, index) => part === eventKey[index])) {
+      return { status: EVENT_CONFLICT, eventKey, ownerClaimId: record.claimId, phase: null,
+        reason: "This claim id is already bound to a different event." };
+    }
+    if (record.choiceBinding !== choiceBinding) {
+      return { status: EVENT_CONFLICT, eventKey, ownerClaimId: record.claimId, phase: record.phase,
+        reason: "This claim id is already bound with a different choice binding." };
+    }
+  }
+
+  const existing = embeddedEvent(actor, id);
+  if (existing) return resolveEventOwner(actor, existing, expected);
+
+  try {
+    await actor.createEmbeddedDocuments(EVENT_ITEM_TYPE, [{
+      _id: id,
+      name: EVENT_ITEM_NAME,
+      type: "loot",
+      img: EVENT_ITEM_IMG,
+      system: {},
+      flags: { ak5e: { [EVENT_FLAG]: {
+        version: 1, eventKey, worldId, eventId, command, targetKey,
+        actorUuid: actor.uuid, targetIdentity, claimId, choiceBinding, phase: "acquired"
+      } } }
+    }], { keepId: true });
+  } catch (error) {
+    // A refused create can be a duplicate (another client won) or a lost acknowledgement after a
+    // durable insert. Read the id back; without a durable record the result is pending, not owned.
+    const raced = embeddedEvent(actor, id);
+    if (raced) return resolveEventOwner(actor, raced, expected);
+    return { status: PENDING_COORDINATION, eventKey, ownerClaimId: null, phase: null,
+      reason: `The event authority did not confirm ownership: ${error?.message ?? "unknown failure"}.` };
+  }
+
+  // A resolved create is only trusted after the document is read back from the durable collection.
+  const stored = embeddedEvent(actor, id);
+  if (!stored) {
+    return { status: PENDING_COORDINATION, eventKey, ownerClaimId: null, phase: null,
+      reason: "The event authority returned without durable ownership evidence." };
+  }
+  return resolveEventOwner(actor, stored, expected);
+}
+
 /**
  * Build one Caster safety engine. `flag` names the Actor flag leaf (`casterSafety` for Caster);
  * `label` only shapes error text. Nothing here runs until a caller invokes the returned calls.
@@ -352,11 +604,13 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
         need(existing.fingerprint === fingerprint, `A ${label} intent ID cannot be reused with different choices or a different author.`);
         if (existing.status === SETTLED) {
           const receipt = readReceiptsFrom(state).find(entry => entry.claimId === existing.id || entry.id === existing.receiptId);
+          await advanceClaimEventPhase(actor, existing);
           return { ...claimView(existing), receipt: receipt ? clone(receipt) : null, resumed: true };
         }
         if (existing.terminal || existing.status === PENDING_COORDINATION) {
           return claimView({ ...existing, share: 0, credit: { credited: false, share: 0 } }, { resumed: true });
         }
+        await advanceClaimEventPhase(actor, existing);
         return claimView(existing, { resumed: true });
       }
 
@@ -411,6 +665,7 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
           [`${TERMINALS_PATH}.${key}`]: { claimId: bound.id, seq, status: SUPERSEDED, supersededBy: authoritative.claimId, atSeq: admitted } });
         return claimView(demoted);
       }
+      await advanceClaimEventPhase(actor, claim);
       return claimView(claim);
     });
   }
@@ -483,7 +738,28 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
       const existing = readReceiptsFrom(state).find(entry => entry.id === receiptId);
       if (existing) {
         need(same(existing, stored), `A ${label} receipt ID cannot be reused with different content.`);
+        await advanceClaimEventPhase(actor, claim);
         return { ...clone(existing), replayed: true };
+      }
+      // An underlying event has exactly one owner. A different claim can never settle it, and a
+      // settled, undone or effect-uncertain event can never be settled again through a new receipt id.
+      const foreignOwner = foreignEventOwner(actor, claim);
+      if (foreignOwner) {
+        return refusal(stored, claim, "The underlying event is owned by another claim.",
+          { conflicts: [foreignOwner.record.claimId] });
+      }
+      const ownOwner = eventOwnersFor(actor, claim).find(({ record }) => record.claimId === claim.id);
+      if (ownOwner && ownOwner.record.phase === "effect-uncertain") {
+        // A failed or acknowledged-lost partial commit may or may not have applied the effect.
+        // Keep the claim pending: no credit and no new write until heal reconciles the durable
+        // outbox/receipt evidence and proves the outcome.
+        return refusal(stored, claim,
+          "The underlying event's effect is uncertain; heal must reconcile durable evidence before settlement.");
+      }
+      if (ownOwner && (ownOwner.record.phase === "settled" || ownOwner.record.phase === "undone")) {
+        return refusal(stored, claim, ownOwner.record.phase === "undone"
+          ? "The underlying event was already undone; it cannot be settled again."
+          : "The underlying event is already settled.");
       }
       if (claim.terminal || claim.status === PENDING_COORDINATION) {
         // Visible refusal: no anchor, no write, no credited share, no second settlement path.
@@ -554,7 +830,12 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
             atomic[`${SCOPES_PATH}.${scopeEntry.scopeKey}.allocations.${scopeEntry.key}.status`] = SUPERSEDED;
         }
       }
-      await commit(actor, atomic);
+      try { await commit(actor, atomic); }
+      catch (error) {
+        // The settlement may have applied before the failure. Ownership survives; phase records doubt.
+        await advanceLinkedEvent(actor, claim, "effect-uncertain");
+        throw error;
+      }
 
       const acked = acknowledgedPaths(actor, planned);
       if (acked.length !== Object.keys(planned).length) {
@@ -563,8 +844,10 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
           credited: false, credit: { credited: false, share: 0, paths: acked } });
         await commit(actor, { [RECEIPTS_PATH]: recipients.map(entry => (entry.id === receiptId ? reconciled : entry)),
           [`${CLAIMS_PATH}.${claimKey(claimId)}`]: { ...claimUpdate, status: CONFLICT, share: 0 } });
+        await advanceLinkedEvent(actor, claim, "effect-uncertain");
         return clone(reconciled);
       }
+      await advanceLinkedEvent(actor, claim, "settled");
       return clone(stored);
     });
   }
@@ -653,6 +936,14 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
         const claim = Object.values(state.claims).find(candidate => candidate.id === (receipt.claimId ?? receipt.intentId));
         if (!claim || !scopeMatches(claim, filter)) continue;
         if (claim.terminal) { entries.push({ claimId: claim.id, receiptId: receipt.id, status: PENDING_COORDINATION, action: "terminal-outbox" }); continue; }
+        if (foreignEventOwner(actor, claim)) {
+          entries.push({ claimId: claim.id, receiptId: receipt.id, status: PENDING_COORDINATION, action: "event-owner-conflict" });
+          continue;
+        }
+        if (ownEventOwner(actor, claim)?.record.phase === "undone") {
+          entries.push({ claimId: claim.id, receiptId: receipt.id, status: PENDING_COORDINATION, action: "event-undone" });
+          continue;
+        }
         const anchor = anchorOf(claim);
         if (!anchor || !same(receipt.anchor ?? null, anchor)) { entries.push({ claimId: claim.id, receiptId: receipt.id, status: PENDING_COORDINATION, action: "unanchored-outbox" }); continue; }
         if (receipt.confirmed !== true) { entries.push({ claimId: claim.id, receiptId: receipt.id, status: PENDING_COORDINATION, action: "unconfirmed-outbox" }); continue; }
@@ -739,6 +1030,15 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
           }
         } else if (claim.terminal || claim.status === PENDING_COORDINATION) {
           entries.push({ claimId: claim.id, status: PENDING_COORDINATION, action: "pending-coordination", terminal: claim.terminal ?? null });
+        } else if (receipt && anchor && same(receipt.anchor ?? null, anchor) && receipt.confirmed === true && foreignEventOwner(actor, claim)) {
+          updates[`${CLAIMS_PATH}.${claimKey(claim.id)}`] = { ...claim, status: PENDING_COORDINATION, share: 0,
+            reason: "The underlying event is owned by another claim." };
+          entries.push({ claimId: claim.id, receiptId: receipt.id, status: PENDING_COORDINATION, action: "event-owner-conflict" });
+        } else if (receipt && anchor && same(receipt.anchor ?? null, anchor) && receipt.confirmed === true
+          && ownEventOwner(actor, claim)?.record.phase === "undone") {
+          updates[`${CLAIMS_PATH}.${claimKey(claim.id)}`] = { ...claim, status: PENDING_COORDINATION, share: 0,
+            reason: "The underlying event was already undone." };
+          entries.push({ claimId: claim.id, receiptId: receipt.id, status: PENDING_COORDINATION, action: "event-undone" });
         } else if (receipt && anchor && same(receipt.anchor ?? null, anchor) && receipt.confirmed === true) {
           updates[`${CLAIMS_PATH}.${claimKey(claim.id)}`] = { ...claim, status: SETTLED, receiptId: receipt.id,
             sealed: true, sealedAnchor: anchor, watermark: prefix.H };
@@ -760,6 +1060,14 @@ export function createCasterSafetyKernel({ flag: flagName = "casterSafety", labe
       }
 
       if (Object.keys(updates).length) await commit(actor, updates);
+      for (const claim of claimed) {
+        const final = updates[`${CLAIMS_PATH}.${claimKey(claim.id)}`]?.status ?? claim.status;
+        const action = entries.find(entry => entry.claimId === claim.id)?.action;
+        if (final === SETTLED) await advanceLinkedEvent(actor, claim, "settled");
+        else if (final === UNDONE) await advanceLinkedEvent(actor, claim, "undone");
+        else if (action === "ambiguous-outbox" || action === "unconfirmed-receipt")
+          await advanceLinkedEvent(actor, claim, "effect-uncertain");
+      }
       return summary(filter, claimed, entries, entries.filter(entry => entry.action === "repaired-presentation").length, prefix);
     });
   }
