@@ -349,11 +349,26 @@ const PLANS = {
  * `cleanup(state, receiptId)` removes the branch's ledger entries when a use is undone.
  */
 export function registerCasterUses({ plans = {}, readings = {}, targetKinds = {}, undoHandlers = {}, legacyCommands = [], cleanup } = {}) {
-  for (const [command, plan] of Object.entries(plans)) { PLANS[command] = plan; EXTRA_COMMANDS.add(command); }
-  for (const command of legacyCommands) LEGACY_COMMANDS.add(command);
-  Object.assign(READINGS, readings);
-  Object.assign(TARGET_KINDS, targetKinds);
-  Object.assign(UNDO_HANDLERS, undoHandlers);
+  const unsafe = new Set(["", "__proto__", "constructor", "prototype"]);
+  const keyed = (map, label) => Object.entries(map).map(([key, value]) => {
+    if (typeof key !== "string" || unsafe.has(key)) throw new Error(`Unsafe ${label} key: ${JSON.stringify(key)}.`);
+    return [key, value];
+  });
+  const planEntries = keyed(plans, "plan");
+  for (const [command, plan] of planEntries) {
+    if (typeof plan !== "function") throw new TypeError(`The plan for ${JSON.stringify(command)} must be a function.`);
+    if (Object.hasOwn(PLANS, command) && PLANS[command] !== plan) throw new Error(`The Caster use ${JSON.stringify(command)} is already registered by another branch.`);
+  }
+  const readingEntries = keyed(readings, "reading"), kindEntries = keyed(targetKinds, "target kind"), undoEntries = keyed(undoHandlers, "undo handler");
+  if (typeof legacyCommands?.[Symbol.iterator] !== "function") throw new TypeError("legacyCommands must be iterable.");
+  const legacy = [...legacyCommands];
+  if (cleanup && typeof cleanup !== "function") throw new TypeError("cleanup must be a function.");
+  // Every check passed: install the batch atomically.
+  for (const [command, plan] of planEntries) { PLANS[command] = plan; EXTRA_COMMANDS.add(command); }
+  for (const command of legacy) LEGACY_COMMANDS.add(command);
+  Object.assign(READINGS, Object.fromEntries(readingEntries));
+  Object.assign(TARGET_KINDS, Object.fromEntries(kindEntries));
+  Object.assign(UNDO_HANDLERS, Object.fromEntries(undoEntries));
   if (cleanup && !LEDGER_CLEANUPS.includes(cleanup)) LEDGER_CLEANUPS.push(cleanup);
 }
 const LEGACY_COMMANDS = new Set();
