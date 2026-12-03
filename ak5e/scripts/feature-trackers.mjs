@@ -1,6 +1,7 @@
 import { CHAPTER_TWO_ORIGINS as ORIGINS } from "./chapter-two-content.mjs";
 import { CHAPTER_THREE_CLASSES as CLASSES } from "./chapter-three-content.mjs";
 import { tagActors, saveAegirRelationship, openFeatureTagSetup, registerFeatureTagHooks } from "./feature-tags.mjs";
+import { getPool, getPoolDefinition, hasPool, setPool } from "./resource-pools.mjs";
 
 const flag = (doc, key) => doc?.getFlag?.("ak5e", key) ?? doc?.flags?.ak5e?.[key];
 const entries = collection => Array.from(collection?.values?.() ?? collection ?? []);
@@ -133,6 +134,22 @@ function formulaMaximum(formula, actor) {
   return Number(formula);
 }
 
+/**
+ * The Officer background is a +3 bonus to the Tactician's single canonical pool, never a
+ * second counter. When the shared pool exists (resourcePools.acumen), project its canonical
+ * value/max directly: max already includes Officer +3, and value preserves the spent balance.
+ * No writes, no re-derivation, no local counter.
+ */
+function canonicalAcumenTracker(actor, item) {
+  const def = getPoolDefinition("acumen");
+  if (!def) return null;
+  if (!hasPool(actor, def)) return null;
+  let pool;
+  try { pool = getPool(actor, "acumen"); } catch { return null; }
+  return { item, key: "uses", label: def.label ?? "Acumen", maximum: pool.max, value: pool.value,
+    recovery: "lr", canonicalPool: "acumen" };
+}
+
 function assertOwner(actor, item) {
   if (actor?.type !== "character" || !actor.isOwner || item?.parent !== actor || actor.items.get(item.id) !== item) {
     throw new Error("Change trackers on a feature belonging to a character you own.");
@@ -165,6 +182,13 @@ export function featureTrackers(actor) {
         maximum, value: Math.min(maximum, Math.max(0, maximum - (Number(source.spent) || 0))),
         recovery: configuredUses(item) ? source.recovery?.map(r => r.period).join(", ") : definition[2] });
     }
+    // Officer is a bonus to the optimal single Tactician pool: project the canonical pool and
+    // never also show the background item's own counter (the older `!tactician` guard below
+    // keeps the second tracker suppressed).
+    if (tactician) {
+      const acumen = canonicalAcumenTracker(actor, item);
+      if (acumen) tracked.push(acumen);
+    }
     const record = ORIGIN_RECORDS[entry?.id];
     for (const counter of record?.counters ?? []) {
       const maximum = typeof counter.maximum === "function" ? counter.maximum(actor) : counter.maximum;
@@ -184,6 +208,8 @@ export async function setFeatureCounter(actor, itemId, key, value) {
   if (!tracker) throw new Error("This feature no longer has that tracker.");
   const amount = Number(value);
   if (!Number.isInteger(amount) || amount < 0 || amount > tracker.maximum) throw new Error(`Enter a whole number from 0 to ${tracker.maximum}.`);
+  // A canonical-pool tracker writes the shared pool, never a parallel local counter.
+  if (tracker.canonicalPool) return setPool(actor, tracker.canonicalPool, amount, { reason: "feature tracker" });
   if (key === "uses") {
     const update = { "system.uses.spent": tracker.maximum - amount };
     if (!configuredUses(item)) {
@@ -233,6 +259,12 @@ export async function recoverFeatureTrackers(actor, _result, config = {}) {
   const updates = [];
   for (const item of entries(actor.items)) {
     if (item.dependentOrigin?.active === false) continue;
+    // The shared canonical pool owns Acumen recovery (including Officer +3). A rest must never
+    // write a second local counter beside it.
+    if (featureSource(item)?.id === "background-military-school-graduate") {
+      const acumen = getPoolDefinition("acumen");
+      if (acumen && hasPool(actor, acumen)) continue;
+    }
     const stored = flag(item, "featureTracking");
     if (!stored) continue;
     const record = ORIGIN_RECORDS[featureSource(item)?.id];

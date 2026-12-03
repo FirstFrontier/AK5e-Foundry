@@ -45,9 +45,18 @@ export function resolveReading(ruling, reading, key, label, options) {
 }
 
 export function currentEpoch() {
-  try { return Number(game.settings.get(MODULE_ID, EPOCH)) || 0; } catch { return 0; }
+  try {
+    const value = Number(game.settings.get(MODULE_ID, EPOCH));
+    return Number.isInteger(value) && value >= 0 ? value : 0;
+  } catch { return 0; }
 }
-export const isLocked = receipt => !receipt || Number(receipt.epoch ?? -1) !== currentEpoch();
+/** A receipt with no valid epoch is locked: a null/zero combat round must never leave receipts unlocked. */
+export const isLocked = receipt => {
+  const raw = receipt?.epoch;
+  if (raw === null || raw === undefined) return true;
+  const epoch = Number(raw);
+  return !receipt || !Number.isInteger(epoch) || epoch !== currentEpoch();
+};
 
 const electedGM = () => game.user?.isGM && game.users?.activeGM?.id === game.user.id;
 async function advanceEpoch() { await game.settings.set(MODULE_ID, EPOCH, currentEpoch() + 1); }
@@ -57,7 +66,9 @@ export function registerPlayUndo() {
   if (registered) return;
   registered = true;
   game.settings.register(MODULE_ID, EPOCH, { scope: "world", config: false, type: Number, default: 0 });
-  const started = combat => Number(combat?.round ?? 0) >= 1;
+  // A started combat is a started encounter even while its round is 0 or null (B-030/037): the
+  // explicit epoch, not the round number, decides whether receipts are locked.
+  const started = combat => Boolean(combat) && (combat.started === true || Number.isFinite(Number(combat.round)) || Number.isFinite(Number(combat.turn)));
   const markStart = async combat => {
     if (!electedGM() || !started(combat) || combat.getFlag?.(MODULE_ID, "encounterStart") !== undefined) return;
     await advanceEpoch();
@@ -65,8 +76,16 @@ export function registerPlayUndo() {
   };
   const report = promise => Promise.resolve(promise).catch(error => console.error("AK5e | encounter window", error));
   Hooks.on("combatStart", combat => report(markStart(combat)));
-  Hooks.on("updateCombat", (combat, changed) => { if ("round" in changed) report(markStart(combat)); });
+  Hooks.on("updateCombat", (combat, changed) => { if ("round" in changed || "turn" in changed) report(markStart(combat)); });
   Hooks.on("deleteCombat", combat => {
-    if (electedGM() && combat.getFlag?.(MODULE_ID, "encounterStart") !== undefined) report(advanceEpoch());
+    // Combat end advances the epoch even when combatStart could not mark the combat (null round),
+    // so its receipts lock; a repeat delete of the same combat never advances twice.
+    if (!electedGM() || combat.getFlag?.(MODULE_ID, "encounterEnd") !== undefined) return;
+    const marked = combat.getFlag?.(MODULE_ID, "encounterStart") !== undefined;
+    if (!marked && combat.started === false) return;
+    return report((async () => {
+      await advanceEpoch();
+      if (typeof combat.setFlag === "function") await combat.setFlag(MODULE_ID, "encounterEnd", currentEpoch());
+    })());
   });
 }

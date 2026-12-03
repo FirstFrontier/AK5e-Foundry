@@ -60,6 +60,8 @@ import { openGuardControls, registerGuardSheetHooks } from "./guard-sheet.mjs";
 import { vanguardSheetApi, registerVanguardSheetHooks, vanguardUses, recordVanguardRuling, openVanguardProgression } from "./vanguard-sheet.mjs";
 import { registerAgentFeatureHooks } from "./agent-features.mjs";
 import { registerAgentVanguardExtension } from "./agent-sheet.mjs";
+import { registerTacticianFeatureHooks } from "./tactician-features.mjs";
+import { registerTacticianVanguardExtension } from "./tactician-sheet.mjs";
 import { registerChargerFeatureHooks } from "./charger-features.mjs";
 import { registerChargerVanguardExtension } from "./charger-sheet.mjs";
 import { registerPioneerFeatureHooks, registerPioneerVanguardExtension } from "./pioneer-features.mjs";
@@ -933,6 +935,8 @@ Hooks.once("ready", () => {
   registerVanguardResolution();
   registerAgentFeatureHooks();
   registerAgentVanguardExtension();
+  registerTacticianFeatureHooks();
+  registerTacticianVanguardExtension();
   registerChargerFeatureHooks();
   registerChargerVanguardExtension();
   registerPioneerFeatureHooks();

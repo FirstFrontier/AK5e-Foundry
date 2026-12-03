@@ -18,6 +18,11 @@ import { requireOverrides, resolveReading, currentEpoch, isLocked } from "./play
 import { applyHealing, applyTempHP } from "./damage-pipeline.mjs";
 import { getReactions, refundReaction, spendReaction } from "./trigger-events.mjs";
 
+// One serialized write coordinator per Actor, shared by every engine instance in this realm, so two
+// owners writing the same Actor cannot interleave read-merge-write. Owner use still writes locally
+// on its first attempt; this lock never waits for a GM acknowledgement.
+const SAVE_MUTEX = keyedSerial();
+
 const getPath = (object, path) => path.split(".").reduce((value, key) => value?.[key], object);
 const clone = value => value === undefined ? undefined : structuredClone(value);
 const deletePath = path => { const parts = path.split("."), leaf = parts.pop(); return `${parts.join(".")}.-=${leaf}`; };
@@ -137,6 +142,33 @@ function reconstructRoll(data, RollClass = globalThis.Roll) {
   return roll;
 }
 
+// Operation-bound target proof over identity/effect fields only. Runtime progress (applied,
+// attempted, ready, relayed) and descriptive/plan-private extras can change without breaking it.
+const TARGET_PROOF_FIELDS = ["uuid", "kind", "key", "path", "value", "featureId", "saveId"];
+const targetProof = (receipt, entry) => opaqueKey(`${receipt.command}:${receipt.id}:${JSON.stringify(TARGET_PROOF_FIELDS.map(field => [field, entry?.[field] ?? null]))}`);
+/** Seal every target entry the plan itself produced, binding it to this operation. Plans that add a
+ * target only in a later trusted callback call this again before their next save. */
+function sealTargets(receipt) {
+  for (const entry of receipt?.targets ?? []) {
+    if (entry && typeof entry === "object") entry.proof = targetProof(receipt, entry);
+  }
+}
+
+// Payload fingerprint over the caller's choices. Confirmation envelope and cosmetic naming do not
+// change what the operation does; target/cost/option fields do.
+const CHOICE_ENVELOPE = new Set(["confirmed", "overrides", "readings", "reading", "targetName", "name", "label", "title", "summary"]);
+function canonicalChoices(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(canonicalChoices);
+  const out = {};
+  for (const key of Object.keys(value).sort()) {
+    if (CHOICE_ENVELOPE.has(key)) continue;
+    out[key] = canonicalChoices(value[key]);
+  }
+  return out;
+}
+const choicesFingerprint = data => opaqueKey(JSON.stringify(canonicalChoices(data ?? {})));
+
 function collectDescendants(state, parentId, visited = new Set()) {
   if (!state?.undo || visited.has(parentId)) return [];
   visited.add(parentId);
@@ -157,10 +189,12 @@ class NoGM extends Error {}
  * records `{path, before, after, max, label}` on the receipt and the shortfall text when the user overrode a shortfall.
  */
 export function spendResource(actor, receipt, { pool, path, amount, label, max }) {
+  need(typeof amount === "number" && Number.isInteger(amount) && amount >= 0, "A resource cost must be a whole number of 0 or more.");
   const record = pool ? getPool(actor, pool) : null;
   const resourcePath = pool ? `flags.ak5e.resourcePools.${pool}.value` : path;
   const before = record ? record.value : Number(getPath(actor, path)) || 0, after = Math.max(0, before - amount);
-  (receipt.resources ??= []).push({ pool: pool ?? null, path: resourcePath, before, after, max: record?.max ?? max ?? null, label });
+  const actual = Math.min(Math.max(before, 0), amount);
+  (receipt.resources ??= []).push({ pool: pool ?? null, path: resourcePath, before, after, requested: amount, actual, shortfall: amount - actual, max: record?.max ?? max ?? null, label });
   if (amount > before) receipt.shortfalls = [...(receipt.shortfalls ?? []), `${label} short by ${amount - before}`];
   return { [resourcePath]: after };
 }
@@ -178,12 +212,195 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
   // Explicit keys distinguish multiple operations on one target without changing legacy receipts.
   const targetUseId = (useId, entry) => entry.key ? `${useId}_${opaqueKey(String(entry.key))}` : useId;
 
+  const outboxFlag = `${ns}Out`;
+  /** Raw cross-realm outbox entries: merge-safe per-receipt dotted writes from any realm. Never trusted blindly. */
+  function readOutbox(actor) {
+    const stored = flag(actor, outboxFlag);
+    if (!stored || typeof stored !== "object" || Array.isArray(stored)) return {};
+    const out = {};
+    for (const key of Object.keys(stored)) {
+      if (["__proto__", "constructor", "prototype"].includes(key)) continue;
+      if (stored[key] && typeof stored[key] === "object") out[key] = stored[key];
+    }
+    return out;
+  }
   function readState(actor) {
     const stored = flag(actor, ns);
     const state = stored && typeof stored === "object" ? structuredClone(stored) : {};
-    return { ...state, undo: Array.isArray(state.undo) ? state.undo : [], data: state.data && typeof state.data === "object" ? state.data : {} };
+    const base = { ...state, revision: Number.isInteger(state.revision) && state.revision >= 0 ? state.revision : 0,
+      conflicts: Array.isArray(state.conflicts) ? state.conflicts : [],
+      undo: Array.isArray(state.undo) ? state.undo : [], data: state.data && typeof state.data === "object" ? state.data : {} };
+    // Union merge-safe outbox receipts into every read so a whole-state write from another realm
+    // that replaced our main state never loses a receipt published through the outbox.
+    try {
+      const ids = new Set(base.undo.map(entry => entry?.id));
+      for (const entry of Object.values(readOutbox(actor))) {
+        const receipt = entry?.receipt;
+        if (receipt && typeof receipt.id === "string" && !ids.has(receipt.id)) { base.undo.push(structuredClone(receipt)); ids.add(receipt.id); }
+      }
+    } catch { /* an unreadable outbox never breaks the main read */ }
+    return base;
   }
-  async function save(actor, state, updates = {}) { await actor.update({ ...updates, [`flags.ak5e.${ns}`]: state }); }
+  /** Dotted deletions for outbox keys whose receipts are now carried by the merged main state.
+   * An outbox key is cleaned only together with the merge-rewrite that adopts its receipt. */
+  function outboxCleanup(actor, state) {
+    const cleanup = {};
+    try {
+      const ids = new Set(state.undo.map(entry => entry?.id));
+      for (const key of Object.keys(readOutbox(actor))) {
+        const receipt = readOutbox(actor)[key]?.receipt;
+        if (receipt && typeof receipt.id === "string" && ids.has(receipt.id)) cleanup[deletePath(`flags.ak5e.${outboxFlag}.${key}`)] = null;
+      }
+    } catch { /* cleanup is best-effort; the next merge retries it */ }
+    return cleanup;
+  }
+  /**
+   * Merge one interrupted local write with the latest stored state instead of overwriting it (B-020).
+   * Receipts are unioned by id, resource spends re-applied as deltas to the value the other client left,
+   * and any write that can no longer be expressed is disclosed on the receipt and public card.
+   */
+  function reconcileWrite(stored, mine, updates, actor) {
+    const storedIds = new Set(stored.undo.map(entry => entry.id));
+    const mineOnly = mine.undo.filter(entry => !storedIds.has(entry.id));
+    for (const receipt of mineOnly) {
+      for (const change of receipt.dataChanges ?? []) {
+        const keys = change.keys ?? change.path.split(".");
+        const current = keys.reduce((value, key) => value?.[key], stored.data ?? {});
+        if (sameValue(current, change.before)) setData(stored.data ??= {}, keys, change.after, change.afterPresent);
+        else (receipt.conflicts ??= []).push({ path: change.path, found: clone(current),
+          text: `Feature state ${change.path} changed in another client; this use's value was not forced over it.` });
+      }
+      for (const change of receipt.flagChanges ?? []) {
+        const current = getPath(actor, change.path);
+        if (sameValue(current, change.before) || sameValue(current, change.after)) continue;
+        delete updates[change.path];
+        (receipt.conflicts ??= []).push({ path: change.path, found: clone(current),
+          text: `${change.path.replace(/^flags\.ak5e\./, "")} changed in another client; this use's value was not forced over it.` });
+      }
+    }
+    mine.undo = [...stored.undo.map(entry => (mine.undo.find(candidate => candidate.id === entry.id) ?? entry)),
+      ...mineOnly];
+    mine.data = stored.data ?? {};
+    mine.conflicts = [...(stored.conflicts ?? []), ...mine.undo.flatMap(entry => entry.conflicts ?? [])];
+    mine.revision = stored.revision;
+  }
+  /**
+   * A resource write stays an absolute value only while no other client committed between this
+   * receipt's creation and now. After a concurrent commit the same actual delta is applied to the
+   * value the other client left, clamped at 0, and the shortfall is disclosed.
+   */
+  function reconcileResources(state, stored, updates, actor, activeReceipt = null) {
+    const candidates = activeReceipt ? [activeReceipt] : state.undo;
+    for (const [path, value] of Object.entries(updates)) {
+      if (!path.startsWith("flags.ak5e.resourcePools.") || !path.endsWith(".value")) continue;
+      const receipt = candidates.find(entry => entry.preparedUpdates && Object.hasOwn(entry.preparedUpdates, path)
+        && (entry.resources ?? []).some(resource => resource.path === path));
+      const resource = receipt?.resources.find(entry => entry.path === path);
+      if (!resource || receipt.status === "undone" || !Number.isInteger(receipt.baseRevision) || stored.revision === receipt.baseRevision) continue;
+      const current = Number(getPath(actor, path)) || 0;
+      if (sameValue(current, resource.before)) continue;
+      const delta = resource.before - resource.after;
+      const next = Math.max(0, current - delta);
+      updates[path] = next;
+      if (next !== resource.after) {
+        const applied = Math.max(0, resource.before - next), requested = resource.requested ?? delta;
+        resource.after = next;
+        resource.shortfall = Math.max(0, requested - applied);
+        receipt.conflicts = [...(receipt.conflicts ?? []), { path, found: current, after: next,
+          text: `${resource.label ?? "Resource"} changed concurrently; ${applied} of ${requested} was applied and the pool is now ${next}.` }];
+        receipt.shortfalls = [...(receipt.shortfalls ?? []), `${resource.label ?? "Resource"} short by ${Math.max(0, requested - applied)}`];
+      }
+    }
+  }
+  const SAVE_ATTEMPTS = 5;
+  /**
+   * Adopt outbox receipts merged from another realm during this save's race and apply only their
+   * resource deltas to the value the other client left (clamped at 0, disclosed on both receipts).
+   * A receipt whose delta the merged state already expresses is not applied twice.
+   */
+  function adoptOutboxDeltas(actor, stored, state, updates, activeReceipt) {
+    // Adopt the deltas of receipts published through the outbox by another realm that main state
+    // does not carry yet. Our own active receipt is reconciled by reconcileResources instead, and
+    // main-state receipts never adopt here; the stored-copy guard below keeps adoption idempotent.
+    const outbox = readOutbox(actor);
+    let mainIds = new Set();
+    try { mainIds = new Set(((flag(actor, ns)?.undo) ?? []).map(entry => entry?.id)); } catch { mainIds = new Set(); }
+    for (const key of Object.keys(outbox)) {
+      const published = outbox[key]?.receipt;
+      if (!published || typeof published.id !== "string") continue;
+      if (mainIds.has(published.id) || published.id === activeReceipt?.id) continue;
+      const receipt = state.undo.find(entry => entry?.id === published.id);
+      if (!receipt) continue;
+      for (const resource of receipt.resources ?? []) {
+        const path = resource?.path;
+        if (typeof path !== "string" || !path.startsWith("flags.ak5e.resourcePools.") || !path.endsWith(".value")) continue;
+        if (receipt.status === "undone") continue;
+        const storedCopy = stored.undo.find(entry => entry?.id === receipt.id)?.resources?.find(entry => entry?.path === path);
+        const current = Number(getPath(actor, path)) || 0;
+        // The merged state already expresses this spend: align our write with it instead of spending again.
+        if (storedCopy && sameValue(storedCopy.after, current) && updates[path] !== current) {
+          updates[path] = current;
+          resource.after = current;
+          continue;
+        }
+        const delta = Number(resource.before) - Number(resource.after);
+        if (!Number.isFinite(delta) || delta <= 0) continue;
+        // The receipt-persistence save carries no pool updates of its own; the delta is then
+        // applied to the live value so the same merge-rewrite carries both receipt and spend.
+        const base = Object.hasOwn(updates, path) ? Number(updates[path]) || 0 : current;
+        const next = Math.max(0, base - delta);
+        if (next === base) continue;
+        updates[path] = next;
+        const requested = resource.requested ?? delta;
+        const applied = Math.max(0, Number(resource.before) - next);
+        resource.after = next;
+        resource.shortfall = Math.max(0, requested - applied);
+        receipt.conflicts = [...(receipt.conflicts ?? []), { path, found: base, after: next,
+          text: `${resource.label ?? "Resource"} changed concurrently; ${applied} of ${requested} was applied and the pool is now ${next}.` }];
+        receipt.shortfalls = [...(receipt.shortfalls ?? []), `${resource.label ?? "Resource"} short by ${Math.max(0, requested - applied)}`];
+        if (activeReceipt && activeReceipt.status !== "undone") {
+          activeReceipt.conflicts = [...(activeReceipt.conflicts ?? []), { path, found: base, after: next,
+            text: `Adopted cross-realm receipt ${receipt.id}: ${applied} of ${requested} ${resource.label ?? "Resource"} applied and the pool is now ${next}.` }];
+        }
+      }
+    }
+  }
+  async function save(actor, state, updates = {}, activeReceipt = null) {
+    // Publish our receipt through the merge-safe outbox first (one dotted key per receipt, so a
+    // concurrent whole-state write from another realm cannot clobber it). The key is deleted only
+    // together with the merge-rewrite that carries the receipt in main state.
+    const outId = activeReceipt && typeof activeReceipt.id === "string" ? activeReceipt.id : null;
+    if (outId) {
+      try { await actor.update({ [`flags.ak5e.${outboxFlag}.${outId}`]: { receipt: clone(activeReceipt), updates: clone(updates) } }); }
+      catch { /* the merge loop below still attempts the main write */ }
+    }
+    return SAVE_MUTEX(actor, async () => {
+      for (let attempt = 0; attempt < SAVE_ATTEMPTS; attempt += 1) {
+        const stored = readState(actor);
+        if (attempt > 0 || stored.revision !== state.revision) reconcileWrite(stored, state, updates, actor);
+        reconcileResources(state, stored, updates, actor, activeReceipt);
+        adoptOutboxDeltas(actor, stored, state, updates, activeReceipt);
+        const previous = state.revision;
+        state.revision = (Number.isInteger(state.revision) && state.revision >= 0 ? state.revision : 0) + 1;
+        try { await actor.update({ ...updates, [`flags.ak5e.${ns}`]: state, ...outboxCleanup(actor, state) }); }
+        catch (error) { state.revision = previous; throw error; }
+        // Read back inside the same serialized section: a receipt missing after the write means a
+        // concurrent whole-state write replaced ours, so merge and rewrite before returning. Every
+        // client's save runs under this coordinator in this realm, so the readback cannot be raced
+        // between read and return; a GM version receipt only reports conflicts and never gates use.
+        const after = readState(actor);
+        const intact = after.revision === state.revision
+          && state.undo.every(entry => after.undo.some(candidate => candidate.id === entry.id));
+        if (intact) return;
+        const conflict = { path: "revision", found: after.revision, after: state.revision,
+          text: "Another client replaced this use at the same revision; both receipts were merged and rewritten." };
+        const target = activeReceipt ?? [...state.undo].reverse().find(entry => entry.status !== "undone");
+        if (target) target.conflicts = [...(target.conflicts ?? []), conflict];
+        else state.conflicts = [...(state.conflicts ?? []), conflict];
+        state.revision = after.revision;
+      }
+    });
+  }
 
   function prepareFlagChanges(actor, receipt, updates) {
     const resourcePaths = new Set((receipt.resources ?? []).map(resource => resource.path));
@@ -292,12 +509,15 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
       need(/^flags\.ak5e\.[A-Za-z0-9_.-]+$/.test(entry.path) && !entry.path.split(".").some(key => ["__proto__", "constructor", "prototype"].includes(key)), "Invalid AK5e flag operation.");
       const done = record(target, source, useId); if (done) return done;
       const before = getPath(target, entry.path);
-      const applied = { before: clone(before), beforePresent: before !== undefined, after: clone(entry.value) };
+      const applied = { path: entry.path, before: clone(before), beforePresent: before !== undefined, after: clone(entry.value) };
       await target.update({ [entry.path]: clone(entry.value), [`flags.ak5e.${appliedFlag}.${appliedKey(source, useId)}`]: applied });
       return applied;
     },
     async revert(source, useId, entry, target) {
       const applied = record(target, source, useId); if (!applied) return { removed: 0 };
+      // Bind the recorded path: a receipt whose entry.path was tampered after apply must never
+      // restore a different AK5e flag that happens to hold the same value.
+      if (typeof applied.path === "string" && applied.path !== entry.path) return { preserved: true };
       if (!sameValue(getPath(target, entry.path), applied.after)) return { preserved: true };
       await target.update({ [applied.beforePresent ? entry.path : deletePath(entry.path)]: applied.beforePresent ? clone(applied.before) : null,
         [`flags.ak5e.${appliedFlag}.${appliedKey(source, useId)}`]: null });
@@ -326,9 +546,10 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
 
   /**
    * GM-client half of the relay: only a change recorded in the source Actor's own receipt can be applied or reversed.
-   * A receipt lives in a flag its owner can write, so before applying, the use's plan must re-check the recorded change
-   * with `plan.validateTarget(source, receipt, entry, target)` (for example a heal no larger than its dice). A plan
-   * without one cannot change other players' Creatures through the relay.
+   * Before applying, the use's plan re-checks the recorded change with `plan.validateTarget` (apply) or
+   * `plan.validateRevert` (revert) when it supplies one, and the recorded target entry must match its
+   * operation-bound proof. The table trusts its owners: a forged entry is refused by those checks, not by
+   * any secret seal or independent plan reconstruction.
    */
   async function relayedTargetChange(source, command, data, user = game.user) {
     need(["apply", "revert"].includes(command), `Unknown relayed ${label} change.`);
@@ -343,10 +564,13 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     const target = await globalThis.fromUuid(entry.uuid);
     if (!target && command === "revert") return { missing: true };
     need(target?.documentName === targetDocument(entry), "The target no longer exists.");
-    if (command === "apply") need(PLANS[receipt.command]?.validateTarget?.(source, receipt, entry, target) === true, "The recorded change is not one this use can make.");
-    // A receipt lives in a flag its owner can write, so a revert is re-checked too when the plan supplies `validateRevert`
-    // (a plan without one keeps the kind's own checks, such as an applied-record lookup).
-    else if (typeof PLANS[receipt.command]?.validateRevert === "function") need(PLANS[receipt.command].validateRevert(source, receipt, entry, target) === true, "The recorded change is not one this use can reverse.");
+    const plan = PLANS[receipt.command];
+    const validator = command === "revert" ? plan?.validateRevert : plan?.validateTarget;
+    if (typeof validator === "function") need(validator(source, receipt, entry, target) === true,
+      command === "revert" ? "The recorded change is not one this use can reverse." : "The recorded change is not one this use can make.");
+    // Engine binding for relayed targets: a proof-less entry (forged pending receipt) is refused
+    // even when the plan's validator would accept its values.
+    need(typeof entry.proof === "string" && entry.proof === targetProof(receipt, entry), "A relayed target needs its operation-bound proof; a proof-less entry is refused.");
     return command === "apply" ? applyTargetChange(source, receipt.id, entry, target) : revertTargetChange(source, receipt.id, entry, target);
   }
   const relay = createOperationKernel({
@@ -364,6 +588,19 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     const target = await globalThis.fromUuid(entry.uuid);
     if (!target && command === "revert") return { missing: true };   // a deleted target leaves nothing to revert
     need(target?.documentName === targetDocument(entry), "The target no longer exists.");
+    const plan = PLANS[receipt.command];
+    const hasTarget = typeof plan?.validateTarget === "function", hasRevert = typeof plan?.validateRevert === "function";
+    // Every target entry the plan produced carries an operation-bound proof; an edited pending
+    // receipt (uuid/kind/key/path/amount) no longer matches it and is refused before any write.
+    // Validators run first so a forged entry fails with the plan's own rejection; the proof then
+    // binds an entry that has no validator to the operation that produced it.
+    const selfOrLocal = target.uuid === source.uuid || KINDS[entry.kind]?.local === true;
+    if (command === "apply") {
+      need(hasTarget || selfOrLocal || typeof entry.proof === "string", `No target validator is registered for ${receipt.command}; this change cannot be applied.`);
+      if (hasTarget) need(plan.validateTarget(source, receipt, entry, target) === true, "The recorded change is not one this use can make.");
+    }
+    if (command === "revert" && hasRevert) need(plan.validateRevert(source, receipt, entry, target) === true, "The recorded change is not one this use can reverse.");
+    if (typeof entry.proof === "string") need(entry.proof === targetProof(receipt, entry), "The recorded target was altered after this use was recorded.");
     if (canWrite(target)) return command === "apply" ? applyTargetChange(source, receipt.id, entry, target) : revertTargetChange(source, receipt.id, entry, target);
     if (!game.users?.activeGM) throw new NoGM("No GM is connected.");
     await relay.submit(source, command, { useId: receipt.id, targetUuid: entry.uuid, ...(entry.key ? { targetKey: entry.key } : {}), confirmation: true }, `${receipt.id}-${command[0]}-${opaqueKey(`${entry.uuid}:${entry.key ?? ""}`)}`);
@@ -379,7 +616,8 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     for (const save of receipt.saves ?? []) lines.push(`<p>${esc(save.name ?? "Target")}: ${esc(save.ability.toUpperCase())} save DC ${esc(save.dc)}${save.resolved ? ` — ${save.success ? "success" : "failure"} (${esc(save.total)})` : " — awaiting its owner's roll"}.</p>`);
     if (receipt.overridden?.length) lines.push(`<p><strong>Used anyway:</strong> ${receipt.overridden.map(esc).join(" ")}</p>`);
     if (receipt.reading) lines.push(`<p><strong>${receipt.readingSource === "ruling" ? "GM ruling applied to this use" : "Player's reading for this use (no GM ruling)"}:</strong> ${esc(receipt.reading)}</p>`);
-    for (const shortfall of receipt.shortfalls ?? []) lines.push(`<p><strong>${esc(shortfall)}.</strong></p>`);
+    if (receipt.shortfalls?.length) lines.push(`<p><strong>${esc(receipt.shortfalls.join(" "))}.</strong></p>`);
+    for (const conflict of receipt.conflicts ?? []) lines.push(`<p><strong>Concurrent change:</strong> ${esc(conflict.text)}</p>`);
     if (receipt.status === "pending") lines.push(`<p><strong>Not applied yet:</strong> ${esc(receipt.lastError ?? "no GM is connected")}. Retry this use from the panel.</p>`);
     if (receipt.status === "awaitingNativeRoll") lines.push("<p><strong>Armed:</strong> complete the matching native roll to consume this benefit. Canceling the roll leaves it armed.</p>");
     if (receipt.targets?.some(entry => entry.relayed)) lines.push("<p>Applied by the GM's client.</p>");
@@ -414,7 +652,7 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     if (receipt.preparedUpdates && !receipt.updatesApplied) {
       receipt.status = "applying";
       receipt.updatesApplied = true;
-      try { await save(actor, state, receipt.preparedUpdates); }
+      try { await save(actor, state, receipt.preparedUpdates, receipt); }
       catch (error) {
         receipt.updatesApplied = readState(actor).undo.find(entry => entry.id === useId)?.updatesApplied === true;
         receipt.status = "pending";
@@ -513,6 +751,7 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
       const plan = PLANS[receipt.command](actor, state, receipt.data, receipt.id);
       need(typeof plan.resolveSave === "function", "This feature does not resolve saving throws.");
       await plan.resolveSave(actor, receipt, state, outcome);
+      sealTargets(receipt);
       rememberData(receipt, before, state.data);
       await saveStateAndFinish(actor, state, receipt);
       return receipt.result;
@@ -560,7 +799,12 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
       const state = readState(actor), existing = state.undo.find(entry => entry.id === operationId);
       if (existing) {
         need(existing.command === name, "That operation ID belongs to a different use.");
+        // Pending/applying is recovery: the recorded data governs, so a retry cannot re-point its
+        // target (vanguard-pg ATK10/PG06). A finished/undone receipt is replayed only for the same
+        // choices; a conflicting claim with a reused ID is rejected (operation-kernel fingerprint rule).
         if (existing.status === "pending" || existing.status === "applying") return finish(actor, existing.id);
+        need(existing.choices === undefined || existing.choices === choicesFingerprint(data),
+        "That operation ID was already used with different choices; start a new use with a new ID.");
         if (existing.status !== "undone") await useCard(actor, existing); // A card lost to an interruption is posted once.
         return existing.result;
       }
@@ -573,8 +817,9 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
         reading = resolveReading(value === undefined ? undefined : value, data.readings?.[plan.reading] ?? data.reading, plan.reading, offered.label, offered.options);
       }
       const receipt = { id: operationId, command: name, title: plan.title, userId: requester.id, epoch: currentEpoch(), createdAt: Date.now(), status: "applying",
-        data: structuredClone(data), overridden: overridden.map(warning => warning.text), targets: [],
-        reading: reading?.source === "player" ? READINGS[plan.reading].options.find(option => option.value === reading.value)?.label ?? String(reading.value) : null };
+        baseRevision: state.revision, choices: choicesFingerprint(data), data: structuredClone(data), overridden: overridden.map(warning => warning.text), targets: [],
+        reading: reading?.source === "player" ? READINGS[plan.reading].options.find(option => option.value === reading.value)?.label ?? String(reading.value) : null,
+        readingValue: reading?.value ?? null };
       const beforeData = clone(state.data);
       receipt.saves = clone(plan.saves ?? []);
       receipt.manualSteps = clone(plan.manualSteps ?? []);
@@ -582,6 +827,7 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
       // "has loaded Munitions to fire") must not be re-run against state the use itself has already consumed.
       if (typeof plan.resolveRoll === "function") receipt.resolvesRoll = true;
       const updates = await plan.apply(state, receipt, reading?.value) ?? {};
+      sealTargets(receipt);
       rememberData(receipt, beforeData, state.data);
       prepareFlagChanges(actor, receipt, updates);
       // Encounter receipts stay available for the whole current window, even when a table records more than 60 uses.
@@ -608,6 +854,7 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
       const rolls = [];
       for (const part of receipt.damageParts) rolls.push(await new DamageRoll(part.formula, data, { type: part.type, types: [part.type] }).evaluate());
       receipt.roll = rolls.reduce((sum, roll) => sum + Number(roll.total), 0);
+      receipt.rollHistory = [...(receipt.rollHistory ?? []), receipt.roll];
       receipt.rollParts = rolls.map((roll, index) => ({ type: receipt.damageParts[index].type, total: roll.total }));
       receipt.serializedRolls = rolls.map(serializeRoll);
       receipt.diceMessagePublished = false;
@@ -619,9 +866,11 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     } else if (receipt.roll === undefined) {
       const roll = await new Roll(receipt.formula, actor.getRollData?.() ?? {}).evaluate();
       receipt.roll = roll.total;
+      receipt.rollHistory = [...(receipt.rollHistory ?? []), roll.total];
       receipt.serializedRoll = serializeRoll(roll);
       receipt.diceMessagePublished = false;
       for (const entry of receipt.targets) if (!entry.ready) { entry.ready = true; (KINDS[entry.kind]?.rolled ?? (e => { e.amount = roll.total; }))(entry, roll.total); }
+      sealTargets(receipt);
       await save(actor, state);
       await roll.toMessage({ speaker: ChatMessage.implementation.getSpeaker({ actor }), flavor: receipt.rollFlavor ?? receipt.title,
         flags: { ak5e: { [operationFlag]: `${receipt.id}-dice`, [actorFlag]: actor.uuid } } });
@@ -652,6 +901,7 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     if (!receipt.rollResolved && typeof resolver === "function") {
       const beforeData = clone(state.data);
       await resolver(actor, receipt, state);
+      sealTargets(receipt);
       rememberData(receipt, beforeData, state.data);
       receipt.rollResolved = true;
       await save(actor, state);
@@ -674,7 +924,12 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     for (const entry of [...descendants, receipt]) {
       for (const resource of (!entry.preparedUpdates || entry.updatesApplied ? entry.resources ?? [] : [])) if (resource.before !== resource.after)
         lines.push(resource.before > resource.after ? `Restores ${resource.before - resource.after} ${resource.label}.` : `Removes the ${resource.after - resource.before} ${resource.label} it gave.`);
+      // A plan that already applied its flag writes at command time (bookkeeping receipt) owns its undo
+      // entirely through undoUpdates/undoNotes; the generic flagChange lines would promise restores the undo
+      // must not perform. Such plans set hidesFlagChangePreview and explain in undoNotes.
+      const hideFlagChanges = PLANS[entry.command]?.hidesFlagChangePreview === true;
       for (const change of (!entry.preparedUpdates || entry.updatesApplied ? entry.flagChanges ?? [] : [])) {
+        if (hideFlagChanges) continue;
         if (sameValue(getPath(actor, change.path), change.after)) lines.push(`Restores ${change.path.replace(/^flags\.ak5e\./, "")} to its prior value.`);
         else lines.push(`Won't restore ${change.path.replace(/^flags\.ak5e\./, "")}: its value changed after this use.`);
       }
@@ -695,15 +950,19 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     }
     return { lines, blocked: locked && !game.user.isGM, locked };
   }
-  async function undoUse(actor, data, requester = game.user) {
+  async function undoUse(actor, data, requester = game.user, seen = new Set()) {
     let state = readState(actor), receipt = state.undo.find(entry => entry.id === data.useId);
     need(receipt, "This use is no longer recorded.");
     if (receipt.status === "undone") return { undone: receipt.id, already: true };
+    // A tampered parentUseId can chain receipts into a cycle (collectDescendants already guards its own
+    // walk). Fail closed here instead of exhausting the call stack; nothing has been written yet.
+    if (seen.has(receipt.id)) throw new Error("This use cannot be undone: its dependency chain is circular.");
+    seen.add(receipt.id);
     need(!isLocked(receipt) || requester.isGM, "This use is locked: its encounter window has ended.");
     // A source feature owns its resolution steps. Reverse descendants first,
     // then re-read the ledger so child undo receipts cannot be overwritten.
     const children = state.undo.filter(entry => entry.parentUseId === receipt.id && entry.status !== "undone").reverse();
-    for (const child of children) await undoUse(actor, { useId: child.id }, requester);
+    for (const child of children) await undoUse(actor, { useId: child.id }, requester, seen);
     state = readState(actor); receipt = state.undo.find(entry => entry.id === data.useId);
     receipt.undoNotes = [...(PLANS[receipt.command]?.undoNotes?.(actor, state, receipt) ?? [])];
     for (const entry of receipt.targets ?? []) {
@@ -744,7 +1003,7 @@ export function createPlayUses({ ns, label, isMember, ruling = () => undefined, 
     }
     for (const cleanup of CLEANUPS) cleanup(state, receipt, actor);
     receipt.status = "undone"; receipt.undoneBy = requester.id; receipt.undoneByName = requester.name;
-    await save(actor, state, updates);
+    await save(actor, state, updates, receipt);
     await useCard(actor, receipt, "undo");
     return { undone: receipt.id };
   }
